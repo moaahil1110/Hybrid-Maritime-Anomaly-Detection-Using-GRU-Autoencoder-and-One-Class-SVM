@@ -68,6 +68,8 @@ app/
   live_client.py               # streams live AIS from aisstream.io to the API and the map (port 5003)
   demo.html                    # live map; open it in a browser
 tests/                         # unit tests, plus an end-to-end run of both scripts
+docs/
+  Maritime-Anomaly-Detection-For-Port-Security.pptx   # project presentation slides
 data/  models/  results/       # created locally, not committed
 ```
 
@@ -163,6 +165,12 @@ This work is designed for real-world maritime monitoring systems where anomaly l
 - 🏗️ Port and coastal security
 - 🔎 Suspicious trajectory detection
 - 📡 AIS-based vessel behavior monitoring
+
+---
+
+## 🎞️ Presentation
+
+The project slides are in [`docs/Maritime-Anomaly-Detection-For-Port-Security.pptx`](docs/Maritime-Anomaly-Detection-For-Port-Security.pptx). They cover the problem, system architecture, training, detector tuning, results and the live demo.
 
 ---
 
