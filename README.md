@@ -63,6 +63,8 @@ pip install -r requirements.txt
 scripts/
   train_autoencoder.py         # trains the Bidirectional GRU autoencoder and the scaler
   train_detector.py            # sets the detection thresholds and evaluates every score
+  fetch_openwaters.py          # downloads a week of local vessel tracks from Open Waters
+  calibrate_region.py          # sets a regional alert threshold from those tracks
 maritime_ad/                   # shared code: paths, data loading, windowing, anomaly injection
 app/
   api.py                       # Flask API: hybrid of reconstruction error and the physics rule (port 5002)
@@ -135,6 +137,20 @@ Anonymous access allows one box of up to 100 square degrees. The client keeps on
 
 Then open `app/demo.html` in a browser.
 
+### Regional thresholds
+
+The alert threshold is set on Baltic traffic, and it flags more elsewhere. Set one from a week of local traffic instead:
+
+```bash
+python scripts/fetch_openwaters.py data/south_india.csv --bbox 5,72,15,82   # about 30 minutes without a token
+python scripts/calibrate_region.py south-india data/south_india.csv
+MARITIME_REGION=south-india python app/api.py
+```
+
+`calibrate_region.py` scores every local window and sets the threshold so the same share of windows is flagged as on the Baltic validation set (0.6%), assuming nearly all local traffic is normal. Pass `--flag-rate` to choose another share. The model and the two score thresholds stay as trained. `/health` shows the region and threshold in use.
+
+For south India and Sri Lanka (box `5,72,15,82`, a week to 15 December 2026, 343 ships, 10,503 windows), the Baltic threshold flags 1.9% of windows and the regional threshold is 1.85. Calibrated on half the ships and checked on the other half (20 random splits), it flags 0.65% of the held-out windows, against 1.75% at the Baltic threshold. There are no labelled anomalies for this area, so its effect on recall is unmeasured; the DTU results below show the usual trade-off.
+
 ---
 
 ## 🛠️ Method
@@ -176,6 +192,29 @@ Full Baltic dataset, 150 epochs on a Colab T4 (the L4 had no free capacity). Tes
 | One-Class SVM (benchmark) | 0.609 | 0.559 | 0.648 | 0.600 | 1.6% |
 
 The hybrid ranks anomalies best (highest PR-AUC) and catches the most (recall 95.5%), but the physics rule alone has the best F1. All three injected patterns are disagreements between reported and actual motion, which is exactly what the physics rule measures, so this benchmark cannot show what the autoencoder adds beyond it: catching unusual movement that breaks no physical rule. The original paper reported 84.79% F1 (99.20% precision, 74.04% recall) with an earlier version of the code; the numbers above come from the corrected pipeline and are not directly comparable.
+
+### Real anomalies: DTU Danish waters
+
+The [DTU labelled set](https://data.dtu.dk/) (CC BY 4.0) has one day of Danish traffic around a collision on 13 December 2021, with 24 tracks labelled abnormal: the colliding ships, search-and-rescue and law-enforcement boats, and ships forced off course. 335 of its 423 tracks are long enough to score (11 points or more), including all 24 abnormal ones. A track's score is its highest window score.
+
+| Score, Baltic threshold | ROC-AUC | PR-AUC | Recall | Precision | Normal tracks flagged |
+|---|---|---|---|---|---|
+| Hybrid (served) | 0.856 | 0.486 | 0.83 | 0.30 | 14.8% |
+| Reconstruction alone | 0.881 | 0.477 | 0.83 | 0.32 | 13.8% |
+| Physics rule alone | 0.839 | 0.455 | 0.50 | 0.46 | 4.5% |
+
+A random guess scores 0.072 PR-AUC. Here the autoencoder matters: it catches 83% of abnormal tracks against 50% for the physics rule, mostly rescue and police boats whose movement is unusual but breaks no physics. The cost is false alarms.
+
+A regional threshold trades some of that recall for fewer false alarms. Averaged over 50 random half splits, calibrating on one half and scoring the other:
+
+| Threshold | Normal tracks flagged | Recall | Precision |
+|---|---|---|---|
+| Baltic (1.13) | 14.8% | 0.83 | 0.31 |
+| Regional, 1% of windows flagged (1.35) | 9.6% | 0.75 | 0.38 |
+| Regional, 0.5% of windows flagged (1.61) | 5.7% | 0.68 | 0.49 |
+| Regional, 0.2% of windows flagged (2.02) | 2.3% | 0.44 | 0.60 |
+
+With 24 abnormal tracks from one day, each one moves recall by about 4 points.
 
 ---
 
