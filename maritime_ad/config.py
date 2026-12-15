@@ -35,15 +35,14 @@ FEATURES = [
 
 KNOTS_TO_MS = 0.514444    # live AIS reports speed in knots; the model uses m/s
 TRACK_GAP_S = 3600        # a longer silence starts a new track segment
-LIVE_MIN_STEP_S = 300     # live points closer than this are skipped (training points are 5-12 min apart)
+LIVE_MIN_STEP_S = 600     # live points closer than this are skipped (training points: median 607 s apart)
 MAX_SPEED_MS = 30.0       # cap for reported and moved speed (about 58 knots)
 
 # Artifact file names (app/api.py reads all of them)
 AUTOENCODER_FILE = "final_autoencoder_model.keras"
 ENCODER_FILE = "gru_encoder.keras"
 SCALER_FILE = "final_data_scaler.pkl"
-DETECTOR_FILE = "final_anomaly_detector.pkl"
-# Which score the API uses (reconstruction error or One-Class SVM) and its threshold
+# Thresholds the API uses, set by scripts/train_detector.py
 DETECTOR_CONFIG_FILE = "detector_config.json"
 # Written by scripts/train_autoencoder.py; scripts/train_detector.py reuses its vessel sample
 TRAINING_CONFIG_FILE = "training_config.json"

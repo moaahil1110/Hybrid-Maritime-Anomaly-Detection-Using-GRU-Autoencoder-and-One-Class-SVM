@@ -25,8 +25,9 @@ Detecting anomalous vessel behavior is challenging — real-world anomaly labels
 
 This project tackles the problem with a simple hybrid pipeline:
 
-- 🧠 **GRU Autoencoder** — learns compact representations of normal vessel trajectories
-- 🎯 **One-Class SVM** — detects abnormal patterns in the learned latent space
+- 🧠 **GRU Autoencoder** — learns to rebuild normal vessel movement; a large rebuild error marks a window as unusual
+- 📐 **Physics rule** — flags reports whose speed or course disagree with the movement between positions
+- 🎯 **One-Class SVM** — the paper's original detector on the latent space, now kept as a benchmark
 
 This makes the approach practical for anomaly detection in **low-label environments**.
 
@@ -61,10 +62,10 @@ pip install -r requirements.txt
 ```
 scripts/
   train_autoencoder.py         # trains the Bidirectional GRU autoencoder and the scaler
-  train_detector.py            # trains the One-Class SVM on latent vectors and evaluates it
+  train_detector.py            # sets the detection thresholds and evaluates every score
 maritime_ad/                   # shared code: paths, data loading, windowing, anomaly injection
 app/
-  api.py                       # Flask API: hybrid ML + rule scoring (port 5002)
+  api.py                       # Flask API: hybrid of reconstruction error and the physics rule (port 5002)
   live_client.py               # streams live AIS from Open Waters to the API and the map (port 5003)
   demo.html                    # live map; open it in a browser
 tests/                         # unit tests, plus an end-to-end run of both scripts
@@ -92,8 +93,7 @@ The scripts write the trained files to `models/latest-model/`, which is where `a
 | `final_data_scaler.pkl` | `train_autoencoder.py` | StandardScaler for the 11 motion features |
 | `final_autoencoder_model.keras` | `train_autoencoder.py` | Full autoencoder |
 | `gru_encoder.keras` | `train_autoencoder.py` | Encoder half: 10 × 11 window → 32-d latent vector |
-| `final_anomaly_detector.pkl` | `train_detector.py` | One-Class SVM on the latent vectors |
-| `detector_config.json` | `train_detector.py` | Which score the API uses (reconstruction error or SVM) and its threshold |
+| `detector_config.json` | `train_detector.py` | Thresholds for reconstruction error, the physics rule and the hybrid score |
 
 `train_detector.py` also writes `results/detector_metrics.json` and its plots. Run either script with `--help` to see its options. Other hyperparameters are set near the top of each script, and window length, features and paths live in `maritime_ad/config.py`. To use other locations, set `MARITIME_DATA_CSV`, `MARITIME_MODEL_DIR` or `MARITIME_RESULTS_DIR`.
 
@@ -146,7 +146,7 @@ Each vessel's AIS track is sorted by time and split wherever the vessel goes sil
 A **Bidirectional GRU Autoencoder** (32-d latent vector) learns to rebuild windows of normal ship movement.
 
 ### 3. Anomaly Detection
-Two scores are compared on the validation vessels: the autoencoder's reconstruction error on a window's last point, and a **One-Class SVM** on the latent vectors. The one with the higher PR-AUC is kept, with the threshold that gives the best validation F1. A simple physics rule is reported as the baseline to beat.
+The served score is a hybrid: the larger of the autoencoder's reconstruction error on a window's last point and a physics rule (m/s by which the reported speed and course disagree with the movement between positions), each divided by its own threshold. All thresholds are the ones with the best F1 on the validation vessels. A **One-Class SVM** on the latent vectors, the paper's original detector, is scored as a benchmark.
 
 ---
 
@@ -160,21 +160,22 @@ The model was tested against the following synthetic anomaly patterns:
 | Course spoof | Reported course and heading reversed over 10 points of a moving ship |
 | Position jump | One position moved 5-20 km off the track |
 
-A window is labelled by its last point, the point the live API judges.
+A window is labelled by its last point, the point the live API judges. Windows that hold an injected point but end on a normal one are left out of the scores, since they are neither clearly normal nor anomalous.
 
 ---
 
 ## 📊 Results
 
-| Metric | Score |
-|---|---|
-| **Precision** | 99.20% |
-| **Recall** | 74.04% |
-| **F1-Score** | 84.79% |
+Full Baltic dataset, 150 epochs on a Colab T4. Test set: 200,000 windows from 366 vessels never used for training or thresholds, 3.1% of them anomalous.
 
-The hybrid GRU-AE + One-Class SVM model effectively detects anomalous trajectories while remaining computationally efficient.
+| Score | PR-AUC | Precision | Recall | F1 | False alarms on normal windows |
+|---|---|---|---|---|---|
+| **Hybrid (served by the API)** | **0.908** | 0.775 | **0.955** | 0.855 | 0.9% |
+| Physics rule alone | 0.898 | 0.849 | 0.937 | **0.891** | 0.5% |
+| Reconstruction error alone | 0.888 | 0.776 | 0.915 | 0.840 | 0.8% |
+| One-Class SVM (benchmark) | 0.609 | 0.559 | 0.648 | 0.600 | 1.6% |
 
-> **Note:** these figures come from the original version of the detector training code. The pipeline has since been corrected: windows now follow each vessel's time-ordered track, anomalies are injected per vessel, and `nu` is chosen on validation data rather than the test set. Re-running the training scripts produces updated figures in `results/detector_metrics.json`.
+The hybrid ranks anomalies best (highest PR-AUC) and catches the most (recall 95.5%), but the physics rule alone has the best F1. All three injected patterns are disagreements between reported and actual motion, which is exactly what the physics rule measures, so this benchmark cannot show what the autoencoder adds beyond it: catching unusual movement that breaks no physical rule. The original paper reported 84.79% F1 (99.20% precision, 74.04% recall) with an earlier version of the code; the numbers above come from the corrected pipeline and are not directly comparable.
 
 ---
 

@@ -1,22 +1,23 @@
-"""Pick the anomaly score and its threshold, then evaluate it on unseen vessels.
+"""Set the anomaly thresholds on validation vessels, then evaluate on unseen test vessels.
 
-Compares two scores from the autoencoder trained by train_autoencoder.py:
-  reconstruction  how badly the autoencoder rebuilds a window's last point
-  one_class_svm   a One-Class SVM fitted on encoder latent vectors of clean training windows
-and keeps the one with the higher PR-AUC on the validation vessels. Its
-threshold is the one with the best validation F1. A physics rule (reported
-speed and course against the movement between positions) is scored alongside
-as the baseline. The hybrid score, which app/api.py uses, is the larger of the
-model score and the physics rule, each divided by its own threshold; its
-threshold is also the one with the best validation F1.
+Scores every window four ways:
+  reconstruction  how badly the autoencoder from train_autoencoder.py rebuilds the last point
+  physics_rule    m/s by which the last point's reported speed and course disagree with
+                  the movement between positions
+  hybrid          the larger of the two above, each divided by its own threshold;
+                  this is what app/api.py serves
+  one_class_svm   a One-Class SVM on encoder latent vectors (the original paper's
+                  detector), kept as a benchmark only
+Every threshold is the one with the best validation F1.
 
 Synthetic anomalies (data.ANOMALY_PATTERNS) are injected only into the
-validation and test vessels. A window's label is its last point's label.
+validation and test vessels. A window's label is its last point's label;
+windows that hold an injected point but end on a normal one are left out.
 
 Input (from train_autoencoder.py, in MARITIME_MODEL_DIR):
   final_data_scaler.pkl, final_autoencoder_model.keras, gru_encoder.keras, training_config.json
 Output:
-  final_anomaly_detector.pkl and detector_config.json in MARITIME_MODEL_DIR
+  detector_config.json in MARITIME_MODEL_DIR
   detector_metrics.json and detector_evaluation.png in MARITIME_RESULTS_DIR
 
 Usage:  python scripts/train_detector.py [--svm-train-samples N] [--eval-samples N]
@@ -64,6 +65,7 @@ from maritime_ad.data import (
     sample_vessels,
     scale_windows,
     split_by_vessel,
+    AMBIGUOUS,
 )
 from maritime_ad.scoring import physics_score, reconstruction_score
 
@@ -90,12 +92,12 @@ def sample(X, y, n):
 
 
 X_train, _ = sample(X_train, None, args.svm_train_samples)
-X_val, y_val = sample(X_val, y_val, args.eval_samples)
-X_test, y_test = sample(X_test, y_test, args.eval_samples)
+X_val, y_val = sample(X_val[y_val != AMBIGUOUS], y_val[y_val != AMBIGUOUS], args.eval_samples)
+X_test, y_test = sample(X_test[y_test != AMBIGUOUS], y_test[y_test != AMBIGUOUS], args.eval_samples)
 for name, y in [("val", y_val), ("test", y_test)]:
     print(f"{name}: {len(y)} windows, {(y > 0).mean():.1%} anomalous")
 
-# %% Scores: reconstruction error, One-Class SVM on latent vectors, physics rule
+# %% Scores: reconstruction error, physics rule, One-Class SVM benchmark
 scaler = joblib.load(config.MODEL_DIR / config.SCALER_FILE)
 autoencoder = tf.keras.models.load_model(config.MODEL_DIR / config.AUTOENCODER_FILE)
 encoder = tf.keras.models.load_model(config.MODEL_DIR / config.ENCODER_FILE)
@@ -115,7 +117,7 @@ def all_scores(X, S):
 val_scores, test_scores = all_scores(X_val, S_val), all_scores(X_test, S_test)
 
 
-# %% Choose the model score by validation PR-AUC and its threshold by validation F1
+# %% Thresholds by validation F1
 def best_f1_threshold(y_true, score):
     precision, recall, thresholds = precision_recall_curve(y_true, score)
     f1 = 2 * precision * recall / np.maximum(precision + recall, 1e-12)
@@ -138,12 +140,10 @@ def report(y, score, threshold):
 
 
 thresholds = {name: best_f1_threshold(y_val > 0, s) for name, s in val_scores.items()}
-method = max(("reconstruction", "one_class_svm"),
-             key=lambda m: average_precision_score(y_val > 0, val_scores[m]))
 
 
 def add_hybrid(scores):
-    scores["hybrid"] = np.maximum(scores[method] / thresholds[method],
+    scores["hybrid"] = np.maximum(scores["reconstruction"] / thresholds["reconstruction"],
                                   scores["physics_rule"] / thresholds["physics_rule"])
 
 
@@ -151,17 +151,15 @@ add_hybrid(val_scores)
 add_hybrid(test_scores)
 thresholds["hybrid"] = best_f1_threshold(y_val > 0, val_scores["hybrid"])
 val = {name: report(y_val, s, thresholds[name]) for name, s in val_scores.items()}
-print({m: round(v["pr_auc"], 4) for m, v in val.items()}, "-> model score:", method)
+print("validation PR-AUC:", {m: round(v["pr_auc"], 4) for m, v in val.items()})
 
-joblib.dump(svm, config.MODEL_DIR / config.DETECTOR_FILE)
-detector_config = {"method": method, "threshold": thresholds[method],
+detector_config = {"reconstruction_threshold": thresholds["reconstruction"],
                    "physics_threshold": thresholds["physics_rule"], "hybrid_threshold": thresholds["hybrid"],
                    "validation": val["hybrid"]}
 (config.MODEL_DIR / config.DETECTOR_CONFIG_FILE).write_text(json.dumps(detector_config, indent=2))
 
 # %% Final evaluation on the test vessels, which played no part in any choice above
 results = {
-    "chosen": method,
     "test": {name: report(y_test, s, thresholds[name]) for name, s in test_scores.items()},
     "validation": val,
     "test_windows": int(len(y_test)),
@@ -186,7 +184,7 @@ for i, p in enumerate(ANOMALY_PATTERNS):
     if (y_test == i + 1).any():
         axes[1].hist(hybrid[y_test == i + 1], bins=bins, alpha=0.5, density=True, label=p)
 axes[1].axvline(thresholds["hybrid"], color="grey", linestyle="--", label="threshold")
-axes[1].set(title=f"Test hybrid score ({method} + physics rule)", xlabel="score", ylabel="density")
+axes[1].set(title="Test hybrid score (reconstruction + physics rule)", xlabel="score", ylabel="density")
 axes[1].legend()
 
 plt.tight_layout()

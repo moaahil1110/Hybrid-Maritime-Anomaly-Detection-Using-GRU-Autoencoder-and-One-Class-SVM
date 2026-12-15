@@ -4,6 +4,7 @@ from sklearn.preprocessing import StandardScaler
 
 from maritime_ad.config import FEATURES, RAW_COLUMNS, SEQ_LEN, TRACK_GAP_S
 from maritime_ad.data import (
+    AMBIGUOUS,
     ANOMALY_PATTERNS,
     block_bounds,
     inject_anomalies,
@@ -83,16 +84,21 @@ def test_injected_labels_stay_inside_one_vessel_and_spare_normal_points():
     assert not changed[injected["label"].to_numpy() == 0].any(), "unlabelled point was modified"
 
     _, y = windows(injected)
-    assert 0 < (y > 0).mean() < 0.1
+    assert 0 < (y > 0).mean() < 0.1 and (y == AMBIGUOUS).any()
 
 
-def test_window_label_is_its_last_point():
+def test_window_label_is_its_last_point_and_tails_are_ambiguous():
     df = inject_anomalies(make_tracks([200] * 5), segments_per_1000=20)
     feats = motion_features(df)
     X, y = make_windows(feats)
-    starts = [np.arange(s, e - SEQ_LEN + 1) for s, e in zip(*block_bounds(feats["segment"]))]
-    last = np.concatenate(starts) + SEQ_LEN - 1
-    np.testing.assert_array_equal(y, feats["label"].to_numpy()[last])
+    starts = np.concatenate([np.arange(s, e - SEQ_LEN + 1) for s, e in zip(*block_bounds(feats["segment"]))])
+    labels = feats["label"].to_numpy()
+    last = labels[starts + SEQ_LEN - 1]
+    np.testing.assert_array_equal(y[last > 0], last[last > 0])
+
+    clean = np.array([not labels[max(s - 1, 0):s + SEQ_LEN].any() for s in starts])
+    assert (y == AMBIGUOUS).any()
+    np.testing.assert_array_equal(y[last == 0] == 0, clean[last == 0])
 
 
 def test_load_ais_sorts_and_fills_unavailable_heading(tmp_path):

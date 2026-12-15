@@ -17,6 +17,7 @@ HEADING_NOT_AVAILABLE = 511
 EARTH_RADIUS_M = 6_371_000
 MIN_MOVE_M = 50
 ANOMALY_PATTERNS = ("speed_spoof", "course_spoof", "position_jump")
+AMBIGUOUS = -1
 
 
 def clean_points(df):
@@ -170,7 +171,9 @@ def make_windows(df, seq_len=SEQ_LEN, features=FEATURES):
     Windows never span two segments. Returns (X, y): X is float32 with shape
     (n_windows, seq_len, n_features); y is the 'label' of each window's last
     point (all zeros if df has no 'label' column), which is the point the live
-    API judges.
+    API judges. A window whose last point is normal but which holds an
+    injected point, or follows one, is neither normal nor anomalous: its y is
+    AMBIGUOUS, and evaluation leaves it out.
     """
     data = df[features].to_numpy(dtype=np.float32)
     point_labels = df["label"].to_numpy() if "label" in df else np.zeros(len(df), dtype=np.int8)
@@ -178,7 +181,12 @@ def make_windows(df, seq_len=SEQ_LEN, features=FEATURES):
     starts = [np.arange(s, e - seq_len + 1) for s, e in zip(*block_bounds(df["segment"])) if e - s >= seq_len]
     window_starts = np.concatenate(starts) if starts else np.empty(0, dtype=np.int64)
     idx = window_starts[:, None] + np.arange(seq_len)
-    return data[idx], point_labels[idx[:, -1]].astype(np.int8)
+    y = point_labels[idx[:, -1]].astype(np.int8)
+    segment = df["segment"].to_numpy()
+    after_injected = np.r_[False, (point_labels[:-1] > 0) & (segment[1:] == segment[:-1])]
+    touched = after_injected | (point_labels > 0)
+    y[(y == 0) & touched[idx].any(axis=1)] = AMBIGUOUS
+    return data[idx], y
 
 
 def scale_windows(X, scaler):
