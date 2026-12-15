@@ -183,6 +183,7 @@ def make_windows(df, seq_len=SEQ_LEN, features=FEATURES):
     idx = window_starts[:, None] + np.arange(seq_len)
     y = point_labels[idx[:, -1]].astype(np.int8)
     segment = df["segment"].to_numpy()
+    # ponytail: misses an injected point dropped as a segment's first row (~0.007% of test points); mark it before motion_features drops it if that ever matters
     after_injected = np.r_[False, (point_labels[:-1] > 0) & (segment[1:] == segment[:-1])]
     touched = after_injected | (point_labels > 0)
     y[(y == 0) & touched[idx].any(axis=1)] = AMBIGUOUS

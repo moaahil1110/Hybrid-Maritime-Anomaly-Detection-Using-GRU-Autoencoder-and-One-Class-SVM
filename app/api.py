@@ -27,6 +27,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - API - %(levelname)
 MODEL_PATH_DIR = config.MODEL_DIR
 SEQ_LEN = config.SEQ_LEN
 POINTS_NEEDED = SEQ_LEN + 1  # each motion feature compares a point with the one before it
+POINT_FIELDS = {'timestamp', *config.RAW_COLUMNS}
 
 # --- Load ML Models ---
 try:
@@ -77,12 +78,14 @@ def predict():
         start_time = time.time()
 
         # Extract and validate input data: time-ordered AIS points, speed in knots
-        body = request.json or {}
+        body = request.get_json(silent=True)
+        body = body if isinstance(body, dict) else {}
         vessel_mmsi = body.get('mmsi', 'Unknown')
         points = body.get('points')
-        if not points or len(points) < POINTS_NEEDED:
-            return jsonify({'error': f'Expected at least {POINTS_NEEDED} points with timestamp, latitude, '
-                                     'longitude, speed (knots), course and heading'}), 400
+        if (not isinstance(points, list) or len(points) < POINTS_NEEDED
+                or not all(isinstance(p, dict) and POINT_FIELDS <= p.keys() for p in points)):
+            return jsonify({'error': f'Expected at least {POINTS_NEEDED} points, each with '
+                                     f'{", ".join(sorted(POINT_FIELDS))} (speed in knots)'}), 400
 
         # Convert to the model's m/s; cap rather than drop speeds above MAX_SPEED_MS, so a wild spoof is scored
         sequence_df = pd.DataFrame(points).assign(mmsi=vessel_mmsi)

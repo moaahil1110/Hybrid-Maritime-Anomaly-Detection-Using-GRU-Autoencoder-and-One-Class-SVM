@@ -55,6 +55,8 @@ ok = client.post('/predict', json=body)
 assert ok.status_code == 200, ok.get_json()
 print(json.dumps(ok.get_json()))
 assert client.post('/predict', json={'points': body['points'][:5]}).status_code == 400
+assert client.post('/predict', json={'points': [{'latitude': 1}] * 11}).status_code == 400
+assert client.post('/predict', data='not json', content_type='application/json').status_code == 400
 spoofed = dict(body, points=[dict(p, speed=p['speed'] + 25) for p in body['points']])
 print(json.dumps(client.post('/predict', json=spoofed).get_json()))
 too_fast = dict(body, points=body['points'][:-1] + [dict(body['points'][-1], speed=90.0)])

@@ -131,7 +131,7 @@ export OPENWATERS_TOKEN="your-token"                # optional: raises the anony
 python app/live_client.py                           # terminal 2: live stream on port 5003
 ```
 
-Anonymous access allows one box of up to 100 square degrees. The client keeps one point per vessel every 5 minutes or more, to match the spacing of the training data, and sends the last 11 points to the API. Coverage comes from shore receivers, so it reaches about 40 nautical miles from the coast.
+Anonymous access allows one box of up to 100 square degrees. The client keeps one point per vessel every 10 minutes or more, to match the spacing of the training data, and sends the last 11 points to the API. Coverage comes from shore receivers, so it reaches about 40 nautical miles from the coast.
 
 Then open `app/demo.html` in a browser.
 
@@ -166,7 +166,7 @@ A window is labelled by its last point, the point the live API judges. Windows t
 
 ## 📊 Results
 
-Full Baltic dataset, 150 epochs on a Colab T4. Test set: 200,000 windows from 366 vessels never used for training or thresholds, 3.1% of them anomalous.
+Full Baltic dataset, 150 epochs on a Colab T4 (the L4 had no free capacity). Test set: 200,000 windows sampled from the 367 test vessels, which were never used for training or thresholds, 3.1% of them anomalous.
 
 | Score | PR-AUC | Precision | Recall | F1 | False alarms on normal windows |
 |---|---|---|---|---|---|
