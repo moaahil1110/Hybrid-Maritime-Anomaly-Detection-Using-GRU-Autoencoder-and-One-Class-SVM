@@ -1,5 +1,7 @@
 # api.py - Enhanced Maritime Anomaly Detection API with 70/30 Hybrid Scoring
+import json
 import os
+import sys
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'  # must be set before TensorFlow is imported
 import time
 import traceback
@@ -10,7 +12,11 @@ import pandas as pd
 import tensorflow as tf
 from flask import Flask, request, jsonify
 from shapely.geometry import Point, Polygon
-from haversine import haversine, Unit
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from maritime_ad import config
+from maritime_ad.data import clean_points, motion_features, scale_windows
+from maritime_ad.scoring import physics_score, reconstruction_score
 
 # --- Bootstrap ---
 app = Flask(__name__)
@@ -24,12 +30,10 @@ HYBRID_THRESHOLD = 0.30  # Anomaly threshold for hybrid score
 
 # --- Model Configuration ---
 # Produced by scripts/train_autoencoder.py and scripts/train_detector.py
-MODEL_PATH_DIR = os.environ.get(
-    'MARITIME_MODEL_DIR',
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'models', 'latest-model'),
-)
-SEQ_LEN = 10
-FEATURES = ['latitude', 'longitude', 'speed', 'course', 'heading']
+MODEL_PATH_DIR = config.MODEL_DIR
+SEQ_LEN = config.SEQ_LEN
+POINTS_NEEDED = SEQ_LEN + 1  # each motion feature compares a point with the one before it
+IMPOSSIBLE_SPEED_MS = 25.0  # about 49 knots between two reported positions
 
 # --- Define Geofenced Zones ---
 NORWEGIAN_EEZ = Polygon([(-0.4907, 56.086), (36.4763, 56.086), (36.4763, 74.5048), (-0.4907, 74.5048)])
@@ -41,9 +45,11 @@ SAFE_ZONES = [PORT_OF_ROGNAN]
 # --- Load ML Models ---
 try:
     logging.info("Loading Enhanced-GRU-AE models...")
-    encoder = tf.keras.models.load_model(os.path.join(MODEL_PATH_DIR, 'gru_encoder.keras'))
-    detector = joblib.load(os.path.join(MODEL_PATH_DIR, 'final_anomaly_detector.pkl'))
-    scaler = joblib.load(os.path.join(MODEL_PATH_DIR, 'final_data_scaler.pkl'))
+    autoencoder = tf.keras.models.load_model(MODEL_PATH_DIR / config.AUTOENCODER_FILE)
+    encoder = tf.keras.models.load_model(MODEL_PATH_DIR / config.ENCODER_FILE)
+    detector = joblib.load(MODEL_PATH_DIR / config.DETECTOR_FILE)
+    scaler = joblib.load(MODEL_PATH_DIR / config.SCALER_FILE)
+    detector_config = json.loads((MODEL_PATH_DIR / config.DETECTOR_CONFIG_FILE).read_text())
     logging.info("✅ All models loaded successfully.")
 except Exception as e:
     logging.error(f"FATAL: Could not load models from {MODEL_PATH_DIR}. Run the scripts in scripts/ "
@@ -51,14 +57,19 @@ except Exception as e:
     exit(1)
 
 # --- Scoring Normalization ---
-def normalize_ml_score(ml_decision):
-    """Convert SVM decision function output to [0,1] score"""
-    # OneClassSVM decision_function is positive for normal (inside the boundary), negative for anomaly
-    # Convert to 0-1 scale where higher = more anomalous
-    normalized = max(0, min(1, (0.5 - ml_decision) / 2))
-    return normalized
+def ml_anomaly_score(window):
+    """Score from the detector train_detector.py chose; higher = more anomalous"""
+    scaled = scale_windows(window, scaler)
+    if detector_config['method'] == 'reconstruction':
+        return float(reconstruction_score(autoencoder, scaled)[0])
+    return float(-detector.decision_function(encoder.predict(scaled, verbose=0))[0])
 
-def calculate_rule_score(sequence_df):
+def normalize_ml_score(ml_score):
+    """Map the ML score to [0,1] so that the trained threshold alone reaches HYBRID_THRESHOLD"""
+    ml_flag_at = detector_config['threshold'] * detector_config['hybrid_threshold']
+    return max(0.0, min(1.0, ml_score / ml_flag_at * HYBRID_THRESHOLD / ML_WEIGHT))
+
+def calculate_rule_score(sequence_df, moved_speed_ms):
     """
     Calculate rule-based anomaly score and return violations
     Returns: (normalized_score, list_of_rule_violations)
@@ -75,15 +86,9 @@ def calculate_rule_score(sequence_df):
     violations = []
     
     # R1: Impossible position jump detection
-    if len(sequence_df) > 1:
-        prev_point = sequence_df.iloc[-2]
-        prev_pos = (prev_point['latitude'], prev_point['longitude'])
-        curr_pos = (last_point['latitude'], last_point['longitude'])
-        distance_km = haversine(prev_pos, curr_pos, unit=Unit.KILOMETERS)
-        
-        if distance_km > 10:  # Impossible jump threshold
-            violations.append(f'Impossible Jump ({distance_km:.1f} km)')
-            rule_score += 0.40
+    if moved_speed_ms > IMPOSSIBLE_SPEED_MS:
+        violations.append(f'Impossible Jump ({moved_speed_ms / config.KNOTS_TO_MS:.0f} knots implied)')
+        rule_score += 0.40
     
     # R2: Suspected illegal fishing in MPA
     if last_point['speed'] < 3 and MARINE_PROTECTED_AREA.contains(current_position):
@@ -117,13 +122,13 @@ def calculate_rule_score(sequence_df):
     
     return min(1.0, rule_score), violations
 
-def calculate_hybrid_score(ml_decision, rule_score, rule_violations):
+def calculate_hybrid_score(ml_score, rule_score, rule_violations):
     """
     Calculate hybrid anomaly score using 70% ML + 30% Rules
     Returns: (is_anomaly, hybrid_score, reason_string)
     """
     # Normalize ML score to [0,1]
-    ml_score_normalized = normalize_ml_score(ml_decision)
+    ml_score_normalized = normalize_ml_score(ml_score)
     
     # Calculate weighted hybrid score
     hybrid_score = (ML_WEIGHT * ml_score_normalized) + (RULE_WEIGHT * rule_score)
@@ -166,31 +171,43 @@ def predict():
     try:
         start_time = time.time()
         
-        # Extract and validate input data
-        data = request.json.get('data')
-        if not data or len(data) != SEQ_LEN:
-            return jsonify({'error': f'Expected {SEQ_LEN} data points'}), 400
-        
-        # Convert to numpy array for ML processing
-        sequence_array = np.array(data, dtype=np.float32)
-        
+        # Extract and validate input data: time-ordered AIS points, speed in knots
+        body = request.json or {}
+        vessel_mmsi = body.get('mmsi', 'Unknown')
+        points = body.get('points')
+        if not points or len(points) < POINTS_NEEDED:
+            return jsonify({'error': f'Expected at least {POINTS_NEEDED} points with timestamp, latitude, '
+                                     'longitude, speed (knots), course and heading'}), 400
+
+        sequence_df = pd.DataFrame(points).assign(mmsi=vessel_mmsi)
+        model_points = clean_points(sequence_df.assign(speed=sequence_df['speed'] * config.KNOTS_TO_MS))
+        features = motion_features(model_points)
+        features = features[features['segment'] == features['segment'].iloc[-1]] if len(features) else features
+        if len(features) < SEQ_LEN:
+            return jsonify({'error': f'Need {POINTS_NEEDED} valid points with no gap over '
+                                     f'{config.TRACK_GAP_S} s'}), 422
+
         # ML Processing Pipeline
-        scaled_sequence = scaler.transform(sequence_array).reshape(1, SEQ_LEN, len(FEATURES))
-        latent_representation = encoder.predict(scaled_sequence, verbose=0)
-        ml_decision = float(detector.decision_function(latent_representation)[0])
-        
+        window = features[config.FEATURES].tail(SEQ_LEN).to_numpy(dtype=np.float32)[None]
+        ml_score = ml_anomaly_score(window)
+
         # Rule-based Processing Pipeline
-        sequence_df = pd.DataFrame(data, columns=FEATURES)
-        rule_score, rule_violations = calculate_rule_score(sequence_df)
-        
-        # Hybrid Score Calculation
-        is_anomaly, hybrid_score, reason = calculate_hybrid_score(ml_decision, rule_score, rule_violations)
+        rule_score, rule_violations = calculate_rule_score(sequence_df, float(features['moved_speed'].iloc[-1]))
+
+        # Physics check: reported speed and course against the movement between positions
+        physics = float(physics_score(window)[0])
+        physics_flag_at = detector_config['physics_threshold'] * detector_config['hybrid_threshold']
+        if physics >= physics_flag_at:
+            rule_violations.append(f'Reported Motion Disagrees With Positions ({physics:.1f} m/s off)')
+
+        # Hybrid Score Calculation; the physics check alone is enough to flag, as in train_detector.py
+        is_anomaly, hybrid_score, reason = calculate_hybrid_score(ml_score, rule_score, rule_violations)
+        is_anomaly = is_anomaly or physics >= physics_flag_at
         
         # Performance timing
         processing_time = (time.time() - start_time) * 1000  # Convert to ms
         
         # Log prediction results
-        vessel_mmsi = sequence_df.iloc[-1].get('mmsi', 'Unknown')
         if is_anomaly:
             logging.warning(f"ANOMALY DETECTED - MMSI: {vessel_mmsi} | Score: {hybrid_score:.3f} | Reason: {reason}")
         else:
@@ -202,12 +219,16 @@ def predict():
             'hybrid_score': round(hybrid_score, 3),
             'reason': reason,
             'scoring_breakdown': {
-                'ml_decision': round(ml_decision, 4),
-                'ml_score_normalized': round(normalize_ml_score(ml_decision), 3),
+                'ml_method': detector_config['method'],
+                'ml_score': round(ml_score, 4),
+                'ml_threshold': round(detector_config['threshold'], 4),
+                'ml_score_normalized': round(normalize_ml_score(ml_score), 3),
                 'ml_weight': ML_WEIGHT,
                 'rule_score': round(rule_score, 3),
                 'rule_weight': RULE_WEIGHT,
                 'rule_violations': rule_violations,
+                'physics_score': round(physics, 3),
+                'physics_threshold': round(physics_flag_at, 3),
                 'threshold': HYBRID_THRESHOLD
             },
             'performance': {

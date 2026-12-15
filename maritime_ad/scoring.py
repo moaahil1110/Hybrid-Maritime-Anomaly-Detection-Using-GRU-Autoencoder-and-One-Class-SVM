@@ -1,0 +1,20 @@
+"""Anomaly scores for windows of motion features; higher means more anomalous."""
+import numpy as np
+
+from .config import FEATURES
+
+_SPEED, _MOVED, _TRACK_COS = (FEATURES.index(f) for f in ("speed", "moved_speed", "track_cos"))
+
+
+def reconstruction_score(autoencoder, scaled_windows):
+    """Mean squared error of the autoencoder's rebuild of each window's last point."""
+    rebuilt = autoencoder.predict(scaled_windows, batch_size=4096, verbose=0)
+    return np.mean((rebuilt[:, -1] - scaled_windows[:, -1]) ** 2, axis=1)
+
+
+def physics_score(windows):
+    """Baseline rule on unscaled windows: m/s by which the last point's report disagrees with its movement."""
+    last = windows[:, -1]
+    speed_gap = np.abs(last[:, _SPEED] - last[:, _MOVED])
+    course_gap = last[:, _SPEED] * (1 - last[:, _TRACK_COS]) / 2
+    return speed_gap + course_gap

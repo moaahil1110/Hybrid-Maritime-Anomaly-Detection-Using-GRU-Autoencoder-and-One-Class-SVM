@@ -1,5 +1,6 @@
 # live_client.py - Enhanced AIS Data Streaming with Hybrid Scoring Integration
 import os
+import sys
 import websocket
 import json
 import time
@@ -9,6 +10,10 @@ import threading
 from flask import Flask
 from flask_socketio import SocketIO
 from flask_cors import CORS
+from datetime import datetime
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from maritime_ad.config import LIVE_MIN_STEP_S, SEQ_LEN, TRACK_GAP_S
 
 # --- Enhanced Logging Setup ---
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - Client - %(levelname)s - %(message)s')
@@ -18,12 +23,23 @@ logging.getLogger('engineio').setLevel(logging.ERROR)
 logging.getLogger('werkzeug').setLevel(logging.ERROR)
 
 # --- Configuration ---
-AISSTREAM_API_KEY = os.environ["AISSTREAM_API_KEY"]  # set in your shell; never commit the key
+# Open Waters AIS (https://openwaters.io/api/ais/) replaces aisstream.io, which shuts down on 31 Dec 2026.
+# Reading needs no token; a free personal token (OPENWATERS_TOKEN) raises the limits.
+OPENWATERS_URL = "wss://ais.openwaters.io/v1/stream"
+OPENWATERS_TOKEN = os.environ.get("OPENWATERS_TOKEN")  # set in your shell; never commit the token
+USER_AGENT = os.environ.get(
+    "MARITIME_USER_AGENT",
+    "maritime-anomaly-detector/2.0 (+https://github.com/moaahil1110/"
+    "Hybrid-Maritime-Anomaly-Detection-Using-GRU-Autoencoder-and-One-Class-SVM)",
+)
 MODEL_API_URL = "http://127.0.0.1:5002/predict"
 HEALTH_CHECK_URL = "http://127.0.0.1:5002/health"
-SEQ_LEN = 10
-FEATURES = ['latitude', 'longitude', 'speed', 'course', 'heading']
-BBOX_CORNERS = [[[54.9, -0.5], [74.6, 36.5]]]  # Norwegian/Baltic Sea region
+POINTS_PER_PREDICTION = SEQ_LEN + 1
+# [minLat, minLon, maxLat, maxLon]; anonymous access allows 100 square degrees. Default: south India and Sri Lanka
+BBOX = [float(v) for v in os.environ.get("MARITIME_BBOX", "5,72,15,82").split(",")]
+POSITION_MESSAGES = {'PositionReport', 'StandardClassBPositionReport'}
+SPEED_NOT_AVAILABLE = 102.3
+HEADING_NOT_AVAILABLE = 511
 
 # --- Setup Flask-SocketIO Server for GUI Communication ---
 app = Flask(__name__)
@@ -79,12 +95,20 @@ def process_vessel_data(ais_point):
         prediction_stats['vessels_tracked'] += 1
         logging.info(f"📡 New vessel tracked: MMSI {mmsi}")
     
-    # Add point to vessel track
-    vessel_tracks[mmsi].append(ais_point)
-    
-    # Maintain sliding window of SEQ_LEN points
-    if len(vessel_tracks[mmsi]) > SEQ_LEN:
-        vessel_tracks[mmsi].pop(0)
+    # Keep points at least LIVE_MIN_STEP_S apart, like the training data; restart after a long silence
+    track = vessel_tracks[mmsi]
+    if track:
+        step_s = (datetime.fromisoformat(ais_point['timestamp']) -
+                  datetime.fromisoformat(track[-1]['timestamp'])).total_seconds()
+        if step_s < LIVE_MIN_STEP_S:
+            return
+        if step_s > TRACK_GAP_S:
+            track.clear()
+    track.append(ais_point)
+
+    # Maintain sliding window of POINTS_PER_PREDICTION points
+    if len(track) > POINTS_PER_PREDICTION:
+        track.pop(0)
     
     # Emit immediate position update for GUI responsiveness
     socketio.emit('vessel_position', {
@@ -95,19 +119,13 @@ def process_vessel_data(ais_point):
     })
     
     # Process prediction when we have enough data points
-    if len(vessel_tracks[mmsi]) == SEQ_LEN:
+    if len(track) == POINTS_PER_PREDICTION:
         try:
-            # Prepare sequence for ML API
-            sequence_for_prediction = [
-                [point[feature] for feature in FEATURES] 
-                for point in vessel_tracks[mmsi]
-            ]
-            
             # Call hybrid prediction API
             start_time = time.time()
             response = requests.post(
-                MODEL_API_URL, 
-                json={'data': sequence_for_prediction},
+                MODEL_API_URL,
+                json={'mmsi': mmsi, 'points': track},
                 timeout=10
             )
             api_time = (time.time() - start_time) * 1000
@@ -154,7 +172,7 @@ def process_vessel_data(ais_point):
                 
         except requests.exceptions.ConnectionError:
             prediction_stats['api_errors'] += 1
-            logging.error("❌ Cannot connect to prediction API. Ensure app.py is running on port 5002")
+            logging.error("❌ Cannot connect to prediction API. Ensure app/api.py is running on port 5002")
             
         except requests.exceptions.Timeout:
             prediction_stats['api_errors'] += 1
@@ -164,94 +182,90 @@ def process_vessel_data(ais_point):
             prediction_stats['api_errors'] += 1
             logging.error(f"❌ Prediction processing error for MMSI {mmsi}: {e}")
 
-# --- AISStream WebSocket Event Handlers ---
-def on_aisstream_message(ws, message):
-    """Handle incoming AIS messages from AISStream.io"""
+# --- Open Waters AIS WebSocket Event Handlers ---
+def on_ais_message(ws, message):
+    """Handle incoming events from the Open Waters AIS stream"""
     try:
-        ais_message = json.loads(message)
-        
-        # Process position reports
-        if ais_message.get('MessageType') == 'PositionReport':
-            position_data = ais_message['Message']['PositionReport']
-            
-            # Extract and normalize vessel data
-            vessel_point = {
-                'mmsi': position_data.get('UserID'),
-                'latitude': float(position_data.get('Latitude', 0.0)),
-                'longitude': float(position_data.get('Longitude', 0.0)),
-                'speed': float(position_data.get('Sog', 0.0)),  # Speed over ground
-                'course': float(position_data.get('Cog', 0.0)),  # Course over ground
-                'heading': position_data.get('TrueHeading', 511)
-            }
-            
-            # Handle invalid heading (511 = not available)
-            if vessel_point['heading'] == 511:
-                vessel_point['heading'] = vessel_point['course']
-            else:
-                vessel_point['heading'] = float(vessel_point['heading'])
-            
-            # Validate data quality
-            if (vessel_point['mmsi'] and 
-                -90 <= vessel_point['latitude'] <= 90 and 
-                -180 <= vessel_point['longitude'] <= 180):
-                
-                process_vessel_data(vessel_point)
-            else:
-                logging.debug(f"⚠️  Invalid AIS data: {vessel_point}")
-                
+        event = json.loads(message)
+        if event.get('type') != 'event':
+            if event.get('type') == 'error':
+                logging.error(f"🌐 AIS feed error: {event}")
+            return
+        if event.get('msg_type') not in POSITION_MESSAGES:
+            return
+
+        report = event['message']
+        sog, cog, heading = report.get('Sog'), report.get('Cog'), report.get('TrueHeading', HEADING_NOT_AVAILABLE)
+        # Skip AIS "not available" speed and course codes
+        if sog is None or cog is None or sog >= SPEED_NOT_AVAILABLE or cog >= 360:
+            return
+
+        vessel_point = {
+            'mmsi': event.get('mmsi'),
+            'timestamp': event['time'][:19] + '+00:00',  # receive time, UTC, whole seconds
+            'latitude': float(event['lat']),
+            'longitude': float(event['lon']),
+            'speed': float(sog),  # knots; the API converts to the model's m/s
+            'course': float(cog),
+            'heading': float(cog if heading is None or heading == HEADING_NOT_AVAILABLE else heading),
+        }
+
+        # Validate data quality
+        if (vessel_point['mmsi'] and
+            -90 <= vessel_point['latitude'] <= 90 and
+            -180 <= vessel_point['longitude'] <= 180):
+
+            process_vessel_data(vessel_point)
+        else:
+            logging.debug(f"⚠️  Invalid AIS data: {vessel_point}")
+
     except json.JSONDecodeError:
         logging.error("❌ Invalid JSON in AIS message")
     except Exception as e:
         logging.error(f"❌ AIS message processing error: {e}")
 
-def on_aisstream_error(ws, error):
-    """Handle AISStream WebSocket errors"""
+def on_ais_error(ws, error):
+    """Handle AIS WebSocket errors"""
     if not isinstance(error, websocket.WebSocketConnectionClosedException):
-        logging.error(f"🌐 AISStream WebSocket Error: {error}")
+        logging.error(f"🌐 AIS WebSocket Error: {error}")
 
-def on_aisstream_close(ws, close_status_code, close_msg):
-    """Handle AISStream connection closure"""
-    logging.warning(f"🌐 AISStream connection closed - Code: {close_status_code}, Message: {close_msg}")
+def on_ais_close(ws, close_status_code, close_msg):
+    """Handle AIS connection closure"""
+    logging.warning(f"🌐 AIS connection closed - Code: {close_status_code}, Message: {close_msg}")
 
-def on_aisstream_open(ws):
-    """Handle AISStream connection opening"""
-    logging.info("🌐 AISStream WebSocket connection established")
-    
-    # Subscribe to AIS data for specified region
-    subscription_message = {
-        "APIKey": AISSTREAM_API_KEY,
-        "BoundingBoxes": BBOX_CORNERS,
-        "FilterMessageTypes": ["PositionReport"]  # Only position reports
-    }
-    
-    ws.send(json.dumps(subscription_message))
-    logging.info(f"📡 Subscribed to AIS data for region: {BBOX_CORNERS}")
+def on_ais_open(ws):
+    """Subscribe to the configured region once connected"""
+    logging.info("🌐 Open Waters AIS WebSocket connection established")
+    ws.send(json.dumps({"type": "subscribe", "bbox": [BBOX]}))
+    logging.info(f"📡 Subscribed to AIS data for region: {BBOX}")
 
-def run_aisstream_client():
-    """Main AISStream client loop with reconnection logic"""
+def run_ais_client():
+    """Main AIS client loop with reconnection logic"""
     reconnect_delay = 10
     max_reconnect_delay = 300  # 5 minutes max
-    
+    url = f"{OPENWATERS_URL}?key={OPENWATERS_TOKEN}" if OPENWATERS_TOKEN else OPENWATERS_URL
+
     while True:
         try:
-            logging.info("🔄 Connecting to AISStream.io...")
-            
+            logging.info("🔄 Connecting to Open Waters AIS...")
+
             websocket_app = websocket.WebSocketApp(
-                "wss://stream.aisstream.io/v0/stream",
-                on_open=on_aisstream_open,
-                on_message=on_aisstream_message,
-                on_error=on_aisstream_error,
-                on_close=on_aisstream_close
+                url,
+                header=[f"User-Agent: {USER_AGENT}"],
+                on_open=on_ais_open,
+                on_message=on_ais_message,
+                on_error=on_ais_error,
+                on_close=on_ais_close
             )
-            
+
             websocket_app.run_forever()
-            
+
         except Exception as e:
-            logging.error(f"❌ AISStream client error: {e}")
-        
-        logging.info(f"⏱️  Reconnecting to AISStream in {reconnect_delay} seconds...")
+            logging.error(f"❌ AIS client error: {e}")
+
+        logging.info(f"⏱️  Reconnecting to AIS feed in {reconnect_delay} seconds...")
         time.sleep(reconnect_delay)
-        
+
         # Exponential backoff for reconnection delay
         reconnect_delay = min(reconnect_delay * 1.5, max_reconnect_delay)
 
@@ -271,21 +285,21 @@ def get_status():
 if __name__ == "__main__":
     logging.info("🚢 Starting Enhanced Maritime Anomaly Detection Streaming Server")
     logging.info(f"📊 Target API: {MODEL_API_URL}")
-    logging.info(f"🌐 AIS Data Region: {BBOX_CORNERS}")
+    logging.info(f"🌐 AIS Data Region: {BBOX}")
     
     # Verify API connectivity before starting
     if not check_api_health():
-        logging.warning("⚠️  Warning: Prediction API not responding. Ensure app.py is running.")
+        logging.warning("⚠️  Warning: Prediction API not responding. Ensure app/api.py is running.")
     
-    # Start AISStream client in background thread
-    ais_thread = threading.Thread(target=run_aisstream_client, daemon=True)
+    # Start AIS client in background thread
+    ais_thread = threading.Thread(target=run_ais_client, daemon=True)
     ais_thread.start()
-    logging.info("🚀 AISStream client thread started")
+    logging.info("🚀 AIS client thread started")
     
     # Start Flask-SocketIO server for GUI communication
     try:
         logging.info("🖥️  Starting GUI streaming server on http://127.0.0.1:5003")
-        socketio.run(app, host='0.0.0.0', port=5003, debug=False)
+        socketio.run(app, host='0.0.0.0', port=5003, debug=False, allow_unsafe_werkzeug=True)
     except Exception as e:
         logging.error(f"❌ Failed to start GUI server: {e}")
         exit(1)

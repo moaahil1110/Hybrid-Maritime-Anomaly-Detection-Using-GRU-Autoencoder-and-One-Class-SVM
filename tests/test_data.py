@@ -1,70 +1,112 @@
 import numpy as np
 import pandas as pd
-import pytest
 from sklearn.preprocessing import StandardScaler
 
-from maritime_ad.config import FEATURES, SEQ_LEN
+from maritime_ad.config import FEATURES, RAW_COLUMNS, SEQ_LEN, TRACK_GAP_S
 from maritime_ad.data import (
+    ANOMALY_PATTERNS,
+    block_bounds,
     inject_anomalies,
     load_ais,
     make_windows,
+    motion_features,
     sample_vessels,
     scale_windows,
     split_by_vessel,
-    vessel_bounds,
 )
-from conftest import make_tracks
+from conftest import make_tracks, straight_track
+
+
+def windows(df):
+    return make_windows(motion_features(df))
 
 
 def test_windows_never_cross_vessels():
-    df = make_tracks([15, 12, 5])
-    X, y = make_windows(df)
-    # 15-point track -> 6 windows, 12 -> 3, 5 -> none
-    assert X.shape == (9, SEQ_LEN, len(FEATURES))
-    assert np.all(X[:, :, 0] == X[:, :1, 0]), "a window mixes two vessels"
+    df = make_tracks([16, 12, 5])
+    feats = motion_features(df)
+    X, y = make_windows(feats)
+    # Each vessel loses its first point: 15 -> 6 windows, 11 -> 2, 4 -> none
+    assert X.shape == (8, SEQ_LEN, len(FEATURES))
     assert not y.any()
+    assert feats.groupby("segment")["mmsi"].nunique().max() == 1
 
 
-def test_injected_labels_stay_inside_their_segments():
+def test_long_silence_starts_a_new_segment():
+    df = straight_track(30)
+    df.loc[15:, "timestamp"] += pd.Timedelta(seconds=TRACK_GAP_S + 1)
+    feats = motion_features(df)
+    assert feats["segment"].nunique() == 2
+    assert len(feats) == 28
+    assert feats["log_dt"].max() < np.log1p(TRACK_GAP_S)
+
+
+def test_straight_track_features_match_physics():
+    feats = motion_features(straight_track(20, speed=6.0, course=90.0))
+    np.testing.assert_allclose(feats["moved_speed"], 6.0, rtol=1e-3)
+    np.testing.assert_allclose(feats["track_cos"], 1.0, atol=1e-6)
+    np.testing.assert_allclose(feats["turn_cos"], 1.0, atol=1e-9)
+    np.testing.assert_allclose(feats["d_speed"], 0.0, atol=1e-9)
+
+
+def test_features_do_not_depend_on_where_or_which_way():
+    baltic = motion_features(straight_track(20, lat=58.0, lon=20.0, course=30.0))
+    indian = motion_features(straight_track(20, lat=8.0, lon=78.0, course=250.0))
+    np.testing.assert_allclose(baltic[FEATURES], indian[FEATURES], atol=1e-3)
+
+
+def test_track_across_the_date_line_moves_a_short_distance():
+    df = straight_track(3, lat=0.0, lon=179.99, course=90.0, speed=6.0)
+    df.loc[1:, "longitude"] -= 360
+    np.testing.assert_allclose(motion_features(df)["moved_speed"], 6.0, rtol=1e-2)
+
+
+def test_injected_anomalies_show_up_in_the_features():
+    df = make_tracks([400] * 30)
+    clean = motion_features(df)
+    injected = motion_features(inject_anomalies(df, segments_per_1000=10))
+    assert set(np.unique(injected["label"])) == {0, *range(1, len(ANOMALY_PATTERNS) + 1)}
+
+    gap = np.abs(injected[["speed", "moved_speed"]].diff(axis=1)["moved_speed"])
+    speed_spoof = injected["label"] == 1 + ANOMALY_PATTERNS.index("speed_spoof")
+    assert gap[speed_spoof].median() > 4 * gap[injected["label"] == 0].median()
+    jump = injected["label"] == 1 + ANOMALY_PATTERNS.index("position_jump")
+    assert injected.loc[jump, "moved_speed"].median() > 3 * clean["moved_speed"].median()
+
+
+def test_injected_labels_stay_inside_one_vessel_and_spare_normal_points():
     df = make_tracks([400] * 20)
     injected = inject_anomalies(df, segments_per_1000=5)
+    for start, end in zip(*block_bounds(injected["mmsi"])):
+        assert (injected["label"].iloc[start:end] > 0).sum() <= 2 * SEQ_LEN
 
-    # Points are only labelled inside runs that belong to one vessel
-    for start, end in zip(*vessel_bounds(injected["mmsi"])):
-        assert injected["label"].iloc[start:end].sum() <= 2 * SEQ_LEN
-
-    # 2 segments per vessel -> at most 2 * (2 * SEQ_LEN - 1) anomalous windows each
-    _, y = make_windows(injected)
-    assert 0 < y.mean() < 0.15
-
-    changed = ~np.isclose(injected[FEATURES].to_numpy(), df[FEATURES].to_numpy()).all(axis=1)
+    changed = ~np.isclose(injected[RAW_COLUMNS].to_numpy(), df[RAW_COLUMNS].to_numpy()).all(axis=1)
     assert not changed[injected["label"].to_numpy() == 0].any(), "unlabelled point was modified"
 
+    _, y = windows(injected)
+    assert 0 < (y > 0).mean() < 0.1
 
-def test_shuffled_input_cannot_spread_labels(tmp_path):
-    # The old notebook labelled df.loc[start:end] on a shuffled index, which tagged ~99% of rows.
-    df = make_tracks([300] * 30)
-    shuffled = df.sample(frac=1.0, random_state=1).rename(columns={"latitude": "lat", "longitude": "lon"})
+
+def test_window_label_is_its_last_point():
+    df = inject_anomalies(make_tracks([200] * 5), segments_per_1000=20)
+    feats = motion_features(df)
+    X, y = make_windows(feats)
+    starts = [np.arange(s, e - SEQ_LEN + 1) for s, e in zip(*block_bounds(feats["segment"]))]
+    last = np.concatenate(starts) + SEQ_LEN - 1
+    np.testing.assert_array_equal(y, feats["label"].to_numpy()[last])
+
+
+def test_load_ais_sorts_and_fills_unavailable_heading(tmp_path):
+    df = make_tracks([30] * 5)
+    df.loc[3, "heading"] = 511
     csv = tmp_path / "ais.csv"
-    shuffled.to_csv(csv, index=False)
+    df.sample(frac=1.0, random_state=1).rename(columns={"latitude": "lat", "longitude": "lon"}).to_csv(csv, index=False)
 
-    loaded = load_ais(csv, clip_quantiles=None)
+    loaded = load_ais(csv)
     assert loaded["mmsi"].is_monotonic_increasing
     for _, track in loaded.groupby("mmsi"):
         assert track["timestamp"].is_monotonic_increasing
-
-    labelled_share = inject_anomalies(loaded, segments_per_1000=5)["label"].mean()
-    assert labelled_share <= 2 * SEQ_LEN / 300
-
-
-def test_load_ais_replaces_unavailable_heading(tmp_path):
-    df = make_tracks([3]).rename(columns={"latitude": "lat", "longitude": "lon"})
-    df.loc[1, "heading"] = 511
-    csv = tmp_path / "ais.csv"
-    df.to_csv(csv, index=False)
-
-    loaded = load_ais(csv, clip_quantiles=None)
-    assert loaded.loc[1, "heading"] == pytest.approx(loaded.loc[1, "course"])
+    row = loaded[(loaded["mmsi"] == df.loc[3, "mmsi"]) & (loaded["timestamp"] == df.loc[3, "timestamp"])]
+    assert row["heading"].item() == row["course"].item()
 
 
 def test_sample_vessels_keeps_whole_tracks():
@@ -86,7 +128,7 @@ def test_split_by_vessel_has_no_overlap():
 
 
 def test_scale_windows_matches_point_scaling():
-    X, _ = make_windows(make_tracks([30, 30]))
+    X, _ = windows(make_tracks([30, 30]))
     scaler = StandardScaler().fit(X.reshape(-1, X.shape[-1]))
     scaled = scale_windows(X, scaler)
     assert scaled.shape == X.shape and scaled.dtype == np.float32

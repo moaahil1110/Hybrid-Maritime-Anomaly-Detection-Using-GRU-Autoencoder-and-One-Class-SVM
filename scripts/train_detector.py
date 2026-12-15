@@ -1,17 +1,22 @@
-"""Train and evaluate the One-Class SVM detector.
+"""Pick the anomaly score and its threshold, then evaluate it on unseen vessels.
 
-Encodes windows with the encoder from train_autoencoder.py, trains a One-Class
-SVM on latent vectors of clean training windows, picks nu on the validation
-vessels, and reports the final scores once on the untouched test vessels.
+Compares two scores from the autoencoder trained by train_autoencoder.py:
+  reconstruction  how badly the autoencoder rebuilds a window's last point
+  one_class_svm   a One-Class SVM fitted on encoder latent vectors of clean training windows
+and keeps the one with the higher PR-AUC on the validation vessels. Its
+threshold is the one with the best validation F1. A physics rule (reported
+speed and course against the movement between positions) is scored alongside
+as the baseline. The hybrid score, which app/api.py uses, is the larger of the
+model score and the physics rule, each divided by its own threshold; its
+threshold is also the one with the best validation F1.
 
-Synthetic anomalies (speed spike, direction change, location jump, slow
-movement) are injected only into the validation and test vessels, as 10-point
-segments of each vessel's time-ordered track.
+Synthetic anomalies (data.ANOMALY_PATTERNS) are injected only into the
+validation and test vessels. A window's label is its last point's label.
 
 Input (from train_autoencoder.py, in MARITIME_MODEL_DIR):
-  final_data_scaler.pkl, gru_encoder.keras, training_config.json
+  final_data_scaler.pkl, final_autoencoder_model.keras, gru_encoder.keras, training_config.json
 Output:
-  final_anomaly_detector.pkl in MARITIME_MODEL_DIR
+  final_anomaly_detector.pkl and detector_config.json in MARITIME_MODEL_DIR
   detector_metrics.json and detector_evaluation.png in MARITIME_RESULTS_DIR
 
 Usage:  python scripts/train_detector.py [--svm-train-samples N] [--eval-samples N]
@@ -31,12 +36,12 @@ sys.path.insert(0, str(ROOT))
 
 INTERACTIVE = "ipykernel" in sys.modules
 
-parser = argparse.ArgumentParser(description="Train and evaluate the One-Class SVM detector.")
-# A One-Class SVM scales roughly quadratically with training size, so it is fitted on a sample
-parser.add_argument("--svm-train-samples", type=int, default=20_000)
+parser = argparse.ArgumentParser(description="Choose and evaluate the anomaly detector.")
+parser.add_argument("--svm-train-samples", type=int, default=20_000,
+                    help="a One-Class SVM scales roughly quadratically with training size")
 parser.add_argument("--eval-samples", type=int, default=200_000, help="windows sampled from each of val and test")
 parser.add_argument("--segments-per-1000", type=float, default=5,
-                    help="injected anomalous segments per 1,000 points")
+                    help="injected anomalies per 1,000 points")
 args = parser.parse_args([] if INTERACTIVE else None)
 
 import joblib
@@ -45,30 +50,26 @@ if not INTERACTIVE:
     matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
-import seaborn as sns
 import tensorflow as tf
-from sklearn.decomposition import PCA
-from sklearn.ensemble import IsolationForest
-from sklearn.metrics import classification_report, confusion_matrix, f1_score, precision_score, recall_score
+from sklearn.metrics import average_precision_score, f1_score, precision_recall_curve, precision_score, recall_score
 from sklearn.svm import OneClassSVM
 
 from maritime_ad import config
 from maritime_ad.data import (
+    ANOMALY_PATTERNS,
     inject_anomalies,
     load_ais,
     make_windows,
+    motion_features,
     sample_vessels,
     scale_windows,
     split_by_vessel,
 )
+from maritime_ad.scoring import physics_score, reconstruction_score
 
 config.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+NU = 0.05
 
-NU_GRID = [0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
-GAMMA = "auto"
-
-# Reuse the autoencoder's vessel sample so its training vessels never reach the test set
 training_config = json.loads((config.MODEL_DIR / config.TRAINING_CONFIG_FILE).read_text())
 
 # %% Same vessel split as train_autoencoder.py (same sample and seed); anomalies only in val and test
@@ -76,9 +77,9 @@ df = sample_vessels(load_ais(config.DATA_CSV), training_config["sample_vessels"]
 df_train, df_val, df_test = split_by_vessel(df, seed=training_config["seed"])
 del df
 
-X_train, _ = make_windows(df_train)
-X_val, y_val = make_windows(inject_anomalies(df_val, args.segments_per_1000, seed=config.SEED + 1))
-X_test, y_test = make_windows(inject_anomalies(df_test, args.segments_per_1000, seed=config.SEED + 2))
+X_train, _ = make_windows(motion_features(df_train))
+X_val, y_val = make_windows(motion_features(inject_anomalies(df_val, args.segments_per_1000, seed=config.SEED + 1)))
+X_test, y_test = make_windows(motion_features(inject_anomalies(df_test, args.segments_per_1000, seed=config.SEED + 2)))
 
 rng = np.random.default_rng(config.SEED)
 
@@ -91,82 +92,102 @@ def sample(X, y, n):
 X_train, _ = sample(X_train, None, args.svm_train_samples)
 X_val, y_val = sample(X_val, y_val, args.eval_samples)
 X_test, y_test = sample(X_test, y_test, args.eval_samples)
-
 for name, y in [("val", y_val), ("test", y_test)]:
-    print(f"{name}: {len(y)} windows, {y.mean():.1%} anomalous")
+    print(f"{name}: {len(y)} windows, {(y > 0).mean():.1%} anomalous")
 
-# %% Scale with the scaler the encoder was trained with, then encode to latent vectors
+# %% Scores: reconstruction error, One-Class SVM on latent vectors, physics rule
 scaler = joblib.load(config.MODEL_DIR / config.SCALER_FILE)
+autoencoder = tf.keras.models.load_model(config.MODEL_DIR / config.AUTOENCODER_FILE)
 encoder = tf.keras.models.load_model(config.MODEL_DIR / config.ENCODER_FILE)
 
-
-def encode(X):
-    return encoder.predict(scale_windows(X, scaler), batch_size=1024, verbose=0)
-
-
-Z_train, Z_val, Z_test = encode(X_train), encode(X_val), encode(X_test)
-print("Latent vectors:", Z_train.shape, Z_val.shape, Z_test.shape)
+S_train, S_val, S_test = (scale_windows(X, scaler) for X in (X_train, X_val, X_test))
+svm = OneClassSVM(kernel="rbf", gamma="scale", nu=NU).fit(encoder.predict(S_train, batch_size=4096, verbose=0))
 
 
-# %% Choose nu on the validation vessels only
-def scores(y_true, y_pred):
+def all_scores(X, S):
     return {
-        "precision": precision_score(y_true, y_pred, zero_division=0),
-        "recall": recall_score(y_true, y_pred, zero_division=0),
-        "f1": f1_score(y_true, y_pred, zero_division=0),
+        "reconstruction": reconstruction_score(autoencoder, S),
+        "one_class_svm": -svm.decision_function(encoder.predict(S, batch_size=4096, verbose=0)),
+        "physics_rule": physics_score(X),
     }
 
 
-def flagged(model, Z):
-    return (model.predict(Z) == -1).astype(int)  # -1 = outlier = anomaly
+val_scores, test_scores = all_scores(X_val, S_val), all_scores(X_test, S_test)
 
 
-tuning = []
-for nu in NU_GRID:
-    svm = OneClassSVM(kernel="rbf", gamma=GAMMA, nu=nu).fit(Z_train)
-    tuning.append({"nu": nu, **scores(y_val, flagged(svm, Z_val))})
-tuning = pd.DataFrame(tuning)
-print(tuning.round(4).to_string(index=False))
+# %% Choose the model score by validation PR-AUC and its threshold by validation F1
+def best_f1_threshold(y_true, score):
+    precision, recall, thresholds = precision_recall_curve(y_true, score)
+    f1 = 2 * precision * recall / np.maximum(precision + recall, 1e-12)
+    return float(thresholds[np.argmax(f1[:-1])])
 
-best_nu = float(tuning.loc[tuning["f1"].idxmax(), "nu"])
-detector = OneClassSVM(kernel="rbf", gamma=GAMMA, nu=best_nu).fit(Z_train)
-joblib.dump(detector, config.MODEL_DIR / config.DETECTOR_FILE)
-print(f"\nSelected nu = {best_nu} (best validation F1). Saved", config.MODEL_DIR / config.DETECTOR_FILE)
+
+def report(y, score, threshold):
+    flagged = score >= threshold
+    is_anomaly = y > 0
+    return {
+        "pr_auc": float(average_precision_score(is_anomaly, score)),
+        "threshold": threshold,
+        "precision": float(precision_score(is_anomaly, flagged, zero_division=0)),
+        "recall": float(recall_score(is_anomaly, flagged, zero_division=0)),
+        "f1": float(f1_score(is_anomaly, flagged, zero_division=0)),
+        "false_alarm_rate": float(flagged[~is_anomaly].mean()),
+        "recall_by_pattern": {p: float(flagged[y == i + 1].mean()) for i, p in enumerate(ANOMALY_PATTERNS)
+                              if (y == i + 1).any()},
+    }
+
+
+thresholds = {name: best_f1_threshold(y_val > 0, s) for name, s in val_scores.items()}
+method = max(("reconstruction", "one_class_svm"),
+             key=lambda m: average_precision_score(y_val > 0, val_scores[m]))
+
+
+def add_hybrid(scores):
+    scores["hybrid"] = np.maximum(scores[method] / thresholds[method],
+                                  scores["physics_rule"] / thresholds["physics_rule"])
+
+
+add_hybrid(val_scores)
+add_hybrid(test_scores)
+thresholds["hybrid"] = best_f1_threshold(y_val > 0, val_scores["hybrid"])
+val = {name: report(y_val, s, thresholds[name]) for name, s in val_scores.items()}
+print({m: round(v["pr_auc"], 4) for m, v in val.items()}, "-> model score:", method)
+
+joblib.dump(svm, config.MODEL_DIR / config.DETECTOR_FILE)
+detector_config = {"method": method, "threshold": thresholds[method],
+                   "physics_threshold": thresholds["physics_rule"], "hybrid_threshold": thresholds["hybrid"],
+                   "validation": val["hybrid"]}
+(config.MODEL_DIR / config.DETECTOR_CONFIG_FILE).write_text(json.dumps(detector_config, indent=2))
 
 # %% Final evaluation on the test vessels, which played no part in any choice above
-test_pred = flagged(detector, Z_test)
 results = {
-    "one_class_svm": {"nu": best_nu, **scores(y_test, test_pred)},
-    "isolation_forest": scores(
-        y_test, flagged(IsolationForest(contamination="auto", random_state=config.SEED).fit(Z_train), Z_test)
-    ),
-    # Reference point: what flagging every window would score
-    "flag_everything": scores(y_test, np.ones_like(y_test)),
+    "chosen": method,
+    "test": {name: report(y_test, s, thresholds[name]) for name, s in test_scores.items()},
+    "validation": val,
     "test_windows": int(len(y_test)),
-    "test_anomaly_share": float(y_test.mean()),
-    "validation_tuning": tuning.to_dict(orient="records"),
+    "test_anomaly_share": float((y_test > 0).mean()),
 }
-print(classification_report(y_test, test_pred, target_names=["Normal", "Anomaly"], digits=4))
+print(json.dumps(results["test"], indent=2))
 (config.RESULTS_DIR / "detector_metrics.json").write_text(json.dumps(results, indent=2))
 print("Metrics saved to", config.RESULTS_DIR / "detector_metrics.json")
 
-# %% Plots: confusion matrix, latent space, tuning curve
-fig, axes = plt.subplots(1, 3, figsize=(20, 5.5))
+# %% Plots: test precision-recall curves, chosen score by label
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+for name, s in test_scores.items():
+    precision, recall, _ = precision_recall_curve(y_test > 0, s)
+    axes[0].plot(recall, precision, label=f"{name} (PR-AUC {results['test'][name]['pr_auc']:.3f})")
+axes[0].set(title="Test precision-recall", xlabel="Recall", ylabel="Precision")
+axes[0].legend()
 
-sns.heatmap(confusion_matrix(y_test, test_pred), annot=True, fmt="d", cmap="Blues",
-            xticklabels=["Normal", "Anomaly"], yticklabels=["Normal", "Anomaly"], ax=axes[0])
-axes[0].set(title=f"Test confusion matrix (nu={best_nu})", xlabel="Predicted", ylabel="True")
-
-Z_2d = PCA(n_components=2, random_state=config.SEED).fit_transform(Z_test)
-axes[1].scatter(*Z_2d[y_test == 0].T, s=4, alpha=0.4, label="Normal")
-axes[1].scatter(*Z_2d[y_test == 1].T, s=4, alpha=0.4, label="Anomaly", color="tab:red")
-axes[1].set(title="Test latent vectors (PCA)", xlabel="PC 1", ylabel="PC 2")
+hybrid = test_scores["hybrid"]
+bins = np.linspace(np.percentile(hybrid, 0.5), np.percentile(hybrid, 99.9), 80)
+axes[1].hist(hybrid[y_test == 0], bins=bins, alpha=0.5, density=True, label="normal")
+for i, p in enumerate(ANOMALY_PATTERNS):
+    if (y_test == i + 1).any():
+        axes[1].hist(hybrid[y_test == i + 1], bins=bins, alpha=0.5, density=True, label=p)
+axes[1].axvline(thresholds["hybrid"], color="grey", linestyle="--", label="threshold")
+axes[1].set(title=f"Test hybrid score ({method} + physics rule)", xlabel="score", ylabel="density")
 axes[1].legend()
-
-axes[2].plot(tuning["nu"], tuning["f1"], marker="o")
-axes[2].axvline(best_nu, color="grey", linestyle="--", label=f"selected nu = {best_nu}")
-axes[2].set(title="Validation F1 by nu", xlabel="nu", ylabel="Anomaly F1")
-axes[2].legend()
 
 plt.tight_layout()
 plt.savefig(config.RESULTS_DIR / "detector_evaluation.png", bbox_inches="tight")
