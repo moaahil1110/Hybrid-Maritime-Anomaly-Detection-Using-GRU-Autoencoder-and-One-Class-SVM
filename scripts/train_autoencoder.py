@@ -1,13 +1,13 @@
 """Train the Bidirectional GRU autoencoder.
 
-Trains on clean 10-step windows of [latitude, longitude, speed, course, heading]
-from the training vessels and validates on a separate set of vessels.
+Trains on clean 10-step windows of motion features (config.FEATURES) from the
+training vessels and validates on a separate set of vessels.
 
 Input:  the Baltic AIS CSV at MARITIME_DATA_CSV (default data/training_set.csv)
 Output, in MARITIME_MODEL_DIR (default models/latest-model/):
   final_data_scaler.pkl          StandardScaler the encoder was trained with
   final_autoencoder_model.keras  full autoencoder
-  gru_encoder.keras              encoder half (window -> 128-d latent vector)
+  gru_encoder.keras              encoder half (window -> 32-d latent vector)
   training_config.json           settings and vessel sample, reused by train_detector.py
 
 Usage:  python scripts/train_autoencoder.py [--epochs N] [--sample-vessels F]
@@ -30,7 +30,7 @@ INTERACTIVE = "ipykernel" in sys.modules
 
 parser = argparse.ArgumentParser(description="Train the GRU autoencoder.")
 parser.add_argument("--epochs", type=int, default=150, help="maximum epochs; early stopping usually ends sooner")
-parser.add_argument("--batch-size", type=int, default=256)
+parser.add_argument("--batch-size", type=int, default=1024)
 parser.add_argument("--sample-vessels", type=float, default=1.0,
                     help="fraction of vessels to use, e.g. 0.2 for a quicker run")
 args = parser.parse_args([] if INTERACTIVE else None)
@@ -44,12 +44,12 @@ import numpy as np
 import tensorflow as tf
 from sklearn.preprocessing import StandardScaler
 from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
-from tensorflow.keras.layers import GRU, Bidirectional, Dense, Input, RepeatVector, TimeDistributed
+from tensorflow.keras.layers import GRU, Bidirectional, Dense, GaussianNoise, Input, RepeatVector, TimeDistributed
 from tensorflow.keras.models import Model
 from tensorflow.keras.optimizers import Adam
 
 from maritime_ad import config
-from maritime_ad.data import load_ais, make_windows, sample_vessels, scale_windows, split_by_vessel
+from maritime_ad.data import load_ais, make_windows, motion_features, sample_vessels, scale_windows, split_by_vessel
 
 np.random.seed(config.SEED)
 tf.random.set_seed(config.SEED)
@@ -57,8 +57,8 @@ config.MODEL_DIR.mkdir(parents=True, exist_ok=True)
 config.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
 LEARNING_RATE = 1e-3
-GRU_UNITS = 64          # per direction, so the latent vector is 128-d
-NOISE_FACTOR = 0.05     # denoising: train on noisy input, reconstruct the clean window
+GRU_UNITS = 16          # per direction, so the latent vector is 32-d
+NOISE_FACTOR = 0.05     # denoising: noisy input during training, clean target
 
 print("Data:  ", config.DATA_CSV)
 print("Models:", config.MODEL_DIR)
@@ -68,8 +68,8 @@ df = sample_vessels(load_ais(config.DATA_CSV), args.sample_vessels)
 df_train, df_val, _ = split_by_vessel(df)  # the test vessels are only used by train_detector.py
 del df
 
-X_train, _ = make_windows(df_train)
-X_val, _ = make_windows(df_val)
+X_train, _ = make_windows(motion_features(df_train))
+X_val, _ = make_windows(motion_features(df_val))
 print(f"Vessels: train {df_train['mmsi'].nunique()}, val {df_val['mmsi'].nunique()}")
 print(f"Windows: train {X_train.shape}, val {X_val.shape}")
 
@@ -84,20 +84,18 @@ print("Scaler saved to", config.MODEL_DIR / config.SCALER_FILE)
 
 # %% Build and train the autoencoder
 inputs = Input(shape=(config.SEQ_LEN, len(config.FEATURES)), name="window")
-latent = Bidirectional(GRU(GRU_UNITS, activation="relu"), name="encoder")(inputs)
+noisy = GaussianNoise(NOISE_FACTOR)(inputs)
+latent = Bidirectional(GRU(GRU_UNITS), name="encoder")(noisy)
 repeated = RepeatVector(config.SEQ_LEN)(latent)
-decoded = Bidirectional(GRU(GRU_UNITS, activation="relu", return_sequences=True), name="decoder")(repeated)
+decoded = Bidirectional(GRU(GRU_UNITS, return_sequences=True), name="decoder")(repeated)
 outputs = TimeDistributed(Dense(len(config.FEATURES), activation="linear"))(decoded)
 
 autoencoder = Model(inputs, outputs, name="gru_autoencoder")
 autoencoder.compile(optimizer=Adam(learning_rate=LEARNING_RATE), loss="mean_squared_error")
 autoencoder.summary()
 
-rng = np.random.default_rng(config.SEED)
-X_train_noisy = X_train_scaled + NOISE_FACTOR * rng.standard_normal(X_train_scaled.shape, dtype=np.float32)
-
 history = autoencoder.fit(
-    X_train_noisy,
+    X_train_scaled,
     X_train_scaled,
     epochs=args.epochs,
     batch_size=args.batch_size,
@@ -123,6 +121,7 @@ training_config = {
     "best_epoch": best_epoch,
     "best_val_loss": float(min(val_loss)),
     "batch_size": args.batch_size,
+    "features": config.FEATURES,
 }
 (config.MODEL_DIR / config.TRAINING_CONFIG_FILE).write_text(json.dumps(training_config, indent=2))
 print(f"Best epoch {best_epoch} of {len(val_loss)}, val_loss {min(val_loss):.5f}")

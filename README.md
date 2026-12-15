@@ -25,8 +25,9 @@ Detecting anomalous vessel behavior is challenging — real-world anomaly labels
 
 This project tackles the problem with a simple hybrid pipeline:
 
-- 🧠 **GRU Autoencoder** — learns compact representations of normal vessel trajectories
-- 🎯 **One-Class SVM** — detects abnormal patterns in the learned latent space
+- 🧠 **GRU Autoencoder** — learns to rebuild normal vessel movement; a large rebuild error marks a window as unusual
+- 📐 **Physics rule** — flags reports whose speed or course disagree with the movement between positions
+- 🎯 **One-Class SVM** — the paper's original detector on the latent space, now kept as a benchmark
 
 This makes the approach practical for anomaly detection in **low-label environments**.
 
@@ -61,11 +62,11 @@ pip install -r requirements.txt
 ```
 scripts/
   train_autoencoder.py         # trains the Bidirectional GRU autoencoder and the scaler
-  train_detector.py            # trains the One-Class SVM on latent vectors and evaluates it
+  train_detector.py            # sets the detection thresholds and evaluates every score
 maritime_ad/                   # shared code: paths, data loading, windowing, anomaly injection
 app/
-  api.py                       # Flask API: hybrid ML + rule scoring (port 5002)
-  live_client.py               # streams live AIS from aisstream.io to the API and the map (port 5003)
+  api.py                       # Flask API: hybrid of reconstruction error and the physics rule (port 5002)
+  live_client.py               # streams live AIS from Open Waters to the API and the map (port 5003)
   demo.html                    # live map; open it in a browser
 tests/                         # unit tests, plus an end-to-end run of both scripts
 docs/
@@ -89,10 +90,10 @@ The scripts write the trained files to `models/latest-model/`, which is where `a
 
 | File | Written by | Contents |
 |---|---|---|
-| `final_data_scaler.pkl` | `train_autoencoder.py` | StandardScaler for the 5 input features |
+| `final_data_scaler.pkl` | `train_autoencoder.py` | StandardScaler for the 11 motion features |
 | `final_autoencoder_model.keras` | `train_autoencoder.py` | Full autoencoder |
-| `gru_encoder.keras` | `train_autoencoder.py` | Encoder half: 10 × 5 window → 128-d latent vector |
-| `final_anomaly_detector.pkl` | `train_detector.py` | One-Class SVM, `nu` chosen on the validation vessels |
+| `gru_encoder.keras` | `train_autoencoder.py` | Encoder half: 10 × 11 window → 32-d latent vector |
+| `detector_config.json` | `train_detector.py` | Thresholds for reconstruction error, the physics rule and the hybrid score |
 
 `train_detector.py` also writes `results/detector_metrics.json` and its plots. Run either script with `--help` to see its options. Other hyperparameters are set near the top of each script, and window length, features and paths live in `maritime_ad/config.py`. To use other locations, set `MARITIME_DATA_CSV`, `MARITIME_MODEL_DIR` or `MARITIME_RESULTS_DIR`.
 
@@ -100,17 +101,37 @@ The scripts are split into sections with `# %%` markers, so editors such as VS C
 
 Run the tests with `pytest`.
 
+### Training on Google Colab
+
+Pick an **L4 GPU** runtime with High RAM, then run these cells. The trained files go to Google Drive, so they survive the runtime.
+
+```python
+from google.colab import drive; drive.mount("/content/drive")
+!git clone https://github.com/moaahil1110/Hybrid-Maritime-Anomaly-Detection-Using-GRU-Autoencoder-and-One-Class-SVM.git repo
+%cd repo
+!pip -q install -r requirements.txt
+!mkdir -p data && curl -sL -o data/datasets.zip https://media.githubusercontent.com/media/hakola/marine-traffic-modelling/master/data/datasets.zip
+!unzip -o -j -q data/datasets.zip datasets/training_set.csv -d data
+%env MARITIME_MODEL_DIR=/content/drive/MyDrive/maritime/models/latest-model
+%env MARITIME_RESULTS_DIR=/content/drive/MyDrive/maritime/results
+!python scripts/train_autoencoder.py
+!python scripts/train_detector.py
+```
+
 ---
 
 ## 🛰️ Running the Live Demo
 
-Requires a trained model in `models/latest-model/` and an [aisstream.io](https://aisstream.io) API key.
+Requires a trained model in `models/latest-model/`. Live AIS comes from [Open Waters AIS](https://openwaters.io/api/ais/), free for personal and non-commercial use, and readable without a token. (aisstream.io, used before, shuts down on 31 December 2026.)
 
 ```bash
 python app/api.py                                   # terminal 1: API on port 5002
-export AISSTREAM_API_KEY="your-key-here"
+export MARITIME_BBOX="5,72,15,82"                   # optional: minLat,minLon,maxLat,maxLon (default: south India and Sri Lanka)
+export OPENWATERS_TOKEN="your-token"                # optional: raises the anonymous limits
 python app/live_client.py                           # terminal 2: live stream on port 5003
 ```
+
+Anonymous access allows one box of up to 100 square degrees. The client keeps one point per vessel every 10 minutes or more, to match the spacing of the training data, and sends the last 11 points to the API. Coverage comes from shore receivers, so it reaches about 40 nautical miles from the coast.
 
 Then open `app/demo.html` in a browser.
 
@@ -119,13 +140,13 @@ Then open `app/demo.html` in a browser.
 ## 🛠️ Method
 
 ### 1. Data Preparation
-Each vessel's AIS track is sorted by time and cut into overlapping 10-step windows of latitude, longitude, speed, course and heading, which are standardized before training. Rows with missing values are dropped, and a missing heading falls back to the course. Vessels are split into train, validation and test sets, so no vessel appears in more than one set.
+Each vessel's AIS track is sorted by time and split wherever the vessel goes silent for more than an hour. Each point is then compared with the one before it, giving 11 motion features: time since the last point, reported speed, change in speed, speed implied by the two positions, turn, heading minus course, and the direction actually moved minus the reported course (angles as sine and cosine). None of these depend on where the ship is or which way it points, so a model trained in the Baltic can be applied to other seas. Windows are 10 consecutive points, standardized with statistics from the training vessels only. Vessels are split into train, validation and test sets, so no vessel appears in more than one set. Speeds in the training data are in m/s; live AIS reports knots, and the API converts them.
 
 ### 2. Feature Learning
-A **Bidirectional GRU Autoencoder** learns a compact latent representation of normal ship movement.
+A **Bidirectional GRU Autoencoder** (32-d latent vector) learns to rebuild windows of normal ship movement.
 
 ### 3. Anomaly Detection
-The latent vectors are passed to a **One-Class SVM**, which flags patterns that fall outside the learned boundary of normal behavior.
+The served score is a hybrid: the larger of the autoencoder's reconstruction error on a window's last point and a physics rule (m/s by which the reported speed and course disagree with the movement between positions), each divided by its own threshold. All thresholds are the ones with the best F1 on the validation vessels. A **One-Class SVM** on the latent vectors, the paper's original detector, is scored as a benchmark.
 
 ---
 
@@ -135,24 +156,26 @@ The model was tested against the following synthetic anomaly patterns:
 
 | Anomaly Type | Description |
 |---|---|
-| Speed Spike | Sudden, unrealistic acceleration |
-| Direction Change | Abrupt heading shifts |
-| Location Jump | Teleportation-like positional gaps |
-| Slow Movement | Irregular, unusually slow traversal |
+| Speed spoof | Reported speed raised by 8-15 m/s over 10 points, while the positions stay as they were |
+| Course spoof | Reported course and heading reversed over 10 points of a moving ship |
+| Position jump | One position moved 5-20 km off the track |
+
+A window is labelled by its last point, the point the live API judges. Windows that hold an injected point but end on a normal one are left out of the scores, since they are neither clearly normal nor anomalous.
 
 ---
 
 ## 📊 Results
 
-| Metric | Score |
-|---|---|
-| **Precision** | 99.20% |
-| **Recall** | 74.04% |
-| **F1-Score** | 84.79% |
+Full Baltic dataset, 150 epochs on a Colab T4 (the L4 had no free capacity). Test set: 200,000 windows sampled from the 367 test vessels, which were never used for training or thresholds, 3.1% of them anomalous.
 
-The hybrid GRU-AE + One-Class SVM model effectively detects anomalous trajectories while remaining computationally efficient.
+| Score | PR-AUC | Precision | Recall | F1 | False alarms on normal windows |
+|---|---|---|---|---|---|
+| **Hybrid (served by the API)** | **0.908** | 0.775 | **0.955** | 0.855 | 0.9% |
+| Physics rule alone | 0.898 | 0.849 | 0.937 | **0.891** | 0.5% |
+| Reconstruction error alone | 0.888 | 0.776 | 0.915 | 0.840 | 0.8% |
+| One-Class SVM (benchmark) | 0.609 | 0.559 | 0.648 | 0.600 | 1.6% |
 
-> **Note:** these figures come from the original version of the detector training code. The pipeline has since been corrected: windows now follow each vessel's time-ordered track, anomalies are injected per vessel, and `nu` is chosen on validation data rather than the test set. Re-running the training scripts produces updated figures in `results/detector_metrics.json`.
+The hybrid ranks anomalies best (highest PR-AUC) and catches the most (recall 95.5%), but the physics rule alone has the best F1. All three injected patterns are disagreements between reported and actual motion, which is exactly what the physics rule measures, so this benchmark cannot show what the autoencoder adds beyond it: catching unusual movement that breaks no physical rule. The original paper reported 84.79% F1 (99.20% precision, 74.04% recall) with an earlier version of the code; the numbers above come from the corrected pipeline and are not directly comparable.
 
 ---
 

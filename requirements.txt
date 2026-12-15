@@ -10,8 +10,6 @@ ipykernel   # only needed to run the scripts cell by cell in an editor
 
 # API (app/api.py)
 flask
-shapely
-haversine
 
 # Live AIS client (app/live_client.py)
 requests
