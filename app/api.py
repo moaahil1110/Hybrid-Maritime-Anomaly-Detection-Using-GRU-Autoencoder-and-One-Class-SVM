@@ -15,7 +15,7 @@ from flask import Flask, request, jsonify
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from maritime_ad import config
 from maritime_ad.data import clean_points, motion_features, scale_windows
-from maritime_ad.scoring import physics_score, reconstruction_score
+from maritime_ad.scoring import hybrid_score, physics_score, reconstruction_score
 
 # --- Bootstrap ---
 app = Flask(__name__)
@@ -35,6 +35,8 @@ try:
     autoencoder = tf.keras.models.load_model(MODEL_PATH_DIR / config.AUTOENCODER_FILE)
     scaler = joblib.load(MODEL_PATH_DIR / config.SCALER_FILE)
     detector_config = json.loads((MODEL_PATH_DIR / config.DETECTOR_CONFIG_FILE).read_text())
+    REGION = os.environ.get("MARITIME_REGION")
+    FLAG_AT = detector_config['regions'][REGION]['hybrid_threshold'] if REGION else detector_config['hybrid_threshold']
     logging.info("✅ All models loaded successfully.")
 except Exception as e:
     logging.error(f"FATAL: Could not load models from {MODEL_PATH_DIR}. Run the scripts in scripts/ "
@@ -43,20 +45,21 @@ except Exception as e:
 
 
 def score_window(window):
-    """The hybrid score train_detector.py evaluates; the window is flagged at hybrid_threshold"""
+    """The hybrid score train_detector.py evaluates; the window is flagged at FLAG_AT"""
     ml = float(reconstruction_score(autoencoder, scale_windows(window, scaler))[0])
     physics = float(physics_score(window)[0])
     ml_ratio = ml / detector_config['reconstruction_threshold']
     physics_ratio = physics / detector_config['physics_threshold']
-    return ml, physics, ml_ratio, physics_ratio, max(ml_ratio, physics_ratio)
+    hybrid = float(hybrid_score(ml, physics, detector_config['reconstruction_threshold'],
+                                detector_config['physics_threshold']))
+    return ml, physics, ml_ratio, physics_ratio, hybrid
 
 
 def explain(ml_ratio, physics, physics_ratio):
-    flag_at = detector_config['hybrid_threshold']
     reasons = []
-    if ml_ratio >= flag_at:
-        reasons.append(f"ML: Atypical Movement ({ml_ratio / flag_at:.1f}x threshold)")
-    if physics_ratio >= flag_at:
+    if ml_ratio >= FLAG_AT:
+        reasons.append(f"ML: Atypical Movement ({ml_ratio / FLAG_AT:.1f}x threshold)")
+    if physics_ratio >= FLAG_AT:
         reasons.append(f"Physics: Reported Motion Disagrees With Positions ({physics:.1f} m/s off)")
     return " | ".join(reasons) or "Normal"
 
@@ -68,7 +71,8 @@ def health_check():
         'status': 'healthy',
         'timestamp': time.time(),
         'model_loaded': autoencoder is not None,
-        'hybrid_threshold': detector_config['hybrid_threshold'],
+        'region': REGION or 'baltic',
+        'hybrid_threshold': FLAG_AT,
     })
 
 # --- Main Prediction Endpoint ---
@@ -97,8 +101,8 @@ def predict():
                                      f'{config.TRACK_GAP_S} s'}), 422
 
         window = features[config.FEATURES].tail(SEQ_LEN).to_numpy(dtype=np.float32)[None]
-        ml, physics, ml_ratio, physics_ratio, hybrid_score = score_window(window)
-        is_anomaly = hybrid_score >= detector_config['hybrid_threshold']
+        ml, physics, ml_ratio, physics_ratio, score = score_window(window)
+        is_anomaly = score >= FLAG_AT
         reason = explain(ml_ratio, physics, physics_ratio)
 
         # Performance timing
@@ -106,21 +110,21 @@ def predict():
 
         # Log prediction results
         if is_anomaly:
-            logging.warning(f"ANOMALY DETECTED - MMSI: {vessel_mmsi} | Score: {hybrid_score:.3f} | Reason: {reason}")
+            logging.warning(f"ANOMALY DETECTED - MMSI: {vessel_mmsi} | Score: {score:.3f} | Reason: {reason}")
         else:
-            logging.info(f"Normal vessel behavior - MMSI: {vessel_mmsi} | Score: {hybrid_score:.3f}")
+            logging.info(f"Normal vessel behavior - MMSI: {vessel_mmsi} | Score: {score:.3f}")
 
         # Return comprehensive prediction results
         return jsonify({
             'is_anomaly': bool(is_anomaly),
-            'hybrid_score': round(hybrid_score, 3),
+            'hybrid_score': round(score, 3),
             'reason': reason,
             'scoring_breakdown': {
                 'reconstruction_error': round(ml, 4),
                 'reconstruction_ratio': round(ml_ratio, 3),
                 'physics_score': round(physics, 3),
                 'physics_ratio': round(physics_ratio, 3),
-                'threshold': round(detector_config['hybrid_threshold'], 3),
+                'threshold': round(FLAG_AT, 3),
             },
             'performance': {
                 'processing_time_ms': round(processing_time, 2)
@@ -133,5 +137,5 @@ def predict():
 
 if __name__ == '__main__':
     logging.info("🚢 Starting Maritime Anomaly Detection API Server")
-    logging.info(f"🎯 Hybrid threshold: {detector_config['hybrid_threshold']:.3f}")
+    logging.info(f"🎯 Hybrid threshold: {FLAG_AT:.3f} ({REGION or 'baltic'})")
     app.run(host='0.0.0.0', port=5002, debug=False)

@@ -18,3 +18,8 @@ def physics_score(windows):
     speed_gap = np.abs(last[:, _SPEED] - last[:, _MOVED])
     course_gap = last[:, _SPEED] * (1 - last[:, _TRACK_COS]) / 2
     return speed_gap + course_gap
+
+
+def hybrid_score(reconstruction, physics, reconstruction_threshold, physics_threshold):
+    """The served score: the larger of the two scores, each divided by its own threshold."""
+    return np.maximum(reconstruction / reconstruction_threshold, physics / physics_threshold)

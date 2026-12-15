@@ -71,3 +71,15 @@ print(json.dumps(response.get_json()))
     assert normal["scoring_breakdown"]["physics_score"] < 0.5, "knots were not converted to m/s"
     assert spoofed["is_anomaly"]
     assert too_fast["is_anomaly"], "a 90-knot report must be scored, not dropped"
+
+    local = tmp_path / "local.csv"
+    make_tracks([60] * 10, seed=1).rename(columns={"latitude": "lat", "longitude": "lon"}).to_csv(local, index=False)
+    run("calibrate_region.py", env, "testsea", str(local), "--flag-rate", "0.05")
+    region = json.loads((models / "detector_config.json").read_text())["regions"]["testsea"]
+    assert region["windows"] == 10 * (60 - 1 - 9) and region["flag_rate"] == 0.05
+
+    health_check = "import sys; sys.path.insert(0, 'app'); from api import app; print(app.test_client().get('/health').get_json()['hybrid_threshold'])"
+    result = subprocess.run([sys.executable, "-c", health_check], env={**env, "MARITIME_REGION": "testsea"},
+                            cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert float(result.stdout.strip().splitlines()[-1]) == region["hybrid_threshold"], "MARITIME_REGION was ignored"

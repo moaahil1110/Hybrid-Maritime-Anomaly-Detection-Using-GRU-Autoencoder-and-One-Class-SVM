@@ -67,7 +67,7 @@ from maritime_ad.data import (
     split_by_vessel,
     AMBIGUOUS,
 )
-from maritime_ad.scoring import physics_score, reconstruction_score
+from maritime_ad.scoring import hybrid_score, physics_score, reconstruction_score
 
 config.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 NU = 0.05
@@ -143,8 +143,8 @@ thresholds = {name: best_f1_threshold(y_val > 0, s) for name, s in val_scores.it
 
 
 def add_hybrid(scores):
-    scores["hybrid"] = np.maximum(scores["reconstruction"] / thresholds["reconstruction"],
-                                  scores["physics_rule"] / thresholds["physics_rule"])
+    scores["hybrid"] = hybrid_score(scores["reconstruction"], scores["physics_rule"],
+                                    thresholds["reconstruction"], thresholds["physics_rule"])
 
 
 add_hybrid(val_scores)
