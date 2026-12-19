@@ -25,6 +25,9 @@ parser.add_argument("name", help="region name, the value of MARITIME_REGION")
 parser.add_argument("csv", type=Path, help="local AIS points in the training CSV format")
 parser.add_argument("--flag-rate", type=float,
                     help="share of local windows to flag; default: the Baltic validation false-alarm rate")
+parser.add_argument("--split", choices=("all", "val"), default="all",
+                    help="use 'val' when CSV was also used for fine-tuning, to calibrate on unseen validation vessels")
+parser.add_argument("--seed", type=int, help="split_by_vessel seed when --split val (default: config.SEED)")
 args = parser.parse_args()
 
 import joblib
@@ -32,12 +35,14 @@ import numpy as np
 import tensorflow as tf
 
 from maritime_ad import config
-from maritime_ad.data import load_ais, make_windows, motion_features, scale_windows
+from maritime_ad.data import load_ais, make_windows, motion_features, scale_windows, split_by_vessel
 from maritime_ad.scoring import hybrid_score, physics_score, reconstruction_score
 
 config_path = config.MODEL_DIR / config.DETECTOR_CONFIG_FILE
 detector = json.loads(config_path.read_text())
 points = load_ais(args.csv)
+if args.split == "val":
+    _, points, _ = split_by_vessel(points, seed=config.SEED if args.seed is None else args.seed)
 windows, _ = make_windows(motion_features(points))
 if len(windows) < 100:
     sys.exit(f"Only {len(windows)} windows in {args.csv}; record more traffic first")

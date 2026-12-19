@@ -62,9 +62,11 @@ pip install -r requirements.txt
 ```
 scripts/
   train_autoencoder.py         # trains the Bidirectional GRU autoencoder and the scaler
+  finetune_autoencoder.py      # fine-tunes the autoencoder on local traffic (optional Baltic replay)
   train_detector.py            # sets the detection thresholds and evaluates every score
   fetch_openwaters.py          # downloads a week of local vessel tracks from Open Waters
   calibrate_region.py          # sets a regional alert threshold from those tracks
+  evaluate_region.py           # evaluates a model on held-out regional vessels and synthetic anomalies
 maritime_ad/                   # shared code: paths, data loading, windowing, anomaly injection
 app/
   api.py                       # Flask API: hybrid of reconstruction error and the physics rule (port 5002)
@@ -151,6 +153,21 @@ MARITIME_REGION=south-india python app/api.py
 
 For south India and Sri Lanka (box `5,72,15,82`, a week to 15 December 2026, 343 ships, 10,503 windows), the Baltic threshold flags 1.9% of windows and the regional threshold is 1.85. Calibrated on half the ships and checked on the other half (20 random splits), it flags 0.65% of the held-out windows, against 1.75% at the Baltic threshold. There are no labelled anomalies for this area, so its effect on recall is unmeasured; the DTU results below show the usual trade-off.
 
+### Fine-tuning on local traffic
+
+Raising the threshold alone can hurt recall severely in regions with slower coastal traffic. Instead, you can fine-tune all 7,947 autoencoder weights on a larger local sample (keeping the base `StandardScaler` fixed and dropping physics-breaking GPS glitches from local training windows):
+
+```bash
+python scripts/fetch_openwaters.py data/indian_ocean.csv \
+  --bbox 5,72,15,82 --bbox 15,66,25,76 --bbox -2,97,8,107 --max-per-box 600 --resume
+python scripts/finetune_autoencoder.py data/indian_ocean.csv --base-model-dir models/baltic-base
+python scripts/train_detector.py
+python scripts/calibrate_region.py indian-ocean data/indian_ocean.csv --split val
+python scripts/evaluate_region.py data/indian_ocean.csv
+```
+
+Pass `--replay-ratio 1.0` or `2.0` to mix Baltic training windows back into each epoch if preserving Baltic/European ranking matters more than Indian Ocean adaptation. Use `--split val` with `calibrate_region.py` so the regional threshold is set only on unseen validation vessels.
+
 ---
 
 ## 🛠️ Method
@@ -215,6 +232,23 @@ A regional threshold trades some of that recall for fewer false alarms. Averaged
 | Regional, 0.2% of windows flagged (2.02) | 2.3% | 0.44 | 0.60 |
 
 With 24 abnormal tracks from one day, each one moves recall by about 4 points.
+
+### Indian Ocean fine-tuning
+
+We downloaded a week of Open Waters tracks (12–19 December 2026) across three boxes — South India/Sri Lanka (`5,72,15,82`), Mumbai/Arabian Sea (`15,66,25,76`), and Malacca/Singapore Strait (`-2,97,8,107`) — giving 1,461 clean vessels split 60/20/20 by vessel (876 train / 93,835 windows after dropping 1,004 physics glitches, 292 validation / 30,676 windows, 293 held-out test / 28,741 windows).
+
+Four 40-epoch fine-tuning variants were compared on Colab T4 High-RAM (`lr=2e-4` with Baltic replay ratios `0`, `1`, `2`, plus `lr=5e-5` with `1:1` replay) and selected strictly on validation metrics. Local-only fine-tuning (`--replay-ratio 0`, `lr=2e-4`) won cleanly on validation (Indian Ocean synthetic hybrid PR-AUC 0.707 → 0.776; Baltic validation F1 0.889 → 0.894). Held-out test results across all four benchmarks:
+
+| Benchmark (Hybrid score, Baltic threshold) | Baltic base | Fine-tuned (`replay=0`, `lr=2e-4`) | Fine-tuned (`replay=2`, `lr=2e-4`) |
+|---|---|---|---|
+| **Indian Ocean test** — normal windows flagged (293 ships) | 3.38% | **2.63%** | 3.37% |
+| **Indian Ocean test** — synthetic PR-AUC / F1 | 0.827 / 0.634 | **0.872 / 0.683** | 0.840 / 0.636 |
+| **Indian Ocean test** (regional val threshold) — F1 / Recall | 0.674 / 54.4% | **0.737 / 62.4%** | 0.730 / 61.9% |
+| **South India unseen** (143 disjoint ships) — normal flagged / F1 | 1.35% / 0.867 | **0.93% / 0.905** | 1.52% / 0.854 |
+| **Baltic test** (367 ships) — PR-AUC / F1 / FAR | **0.908** / 0.855 / **0.89%** | 0.890 / **0.856** / 0.92% | 0.907 / 0.853 / 0.96% |
+| **DTU Danish waters** (24 real abnormal) — Caught / Normal flagged / F1 | **20/24** / 14.8% / 0.44 | 18/24 / **10.9%** / **0.47** | **20/24** / 14.8% / 0.44 |
+
+**Trade-off:** Fine-tuning without replay gives meaningful Indian Ocean gains (22% fewer false alarms on held-out Indian Ocean ships, 31% fewer on disjoint South India ships, +4.4 points PR-AUC, +5.0 points F1) while keeping Baltic F1 unchanged (0.856), at the cost of mild forgetting in European waters (−1.8 points Baltic PR-AUC and 2 fewer real DTU catches, though DTU F1 rises from 0.44 to 0.47 due to fewer false alarms). With a 7,947-parameter model, heavy Baltic replay (`1:1` or `2:1`) preserves Baltic/DTU scores completely but anchors the weights too tightly to improve Indian Ocean traffic. As before, there are no labelled real anomalies for the Indian Ocean, so Indian Ocean recall is measured on synthetic anomalies only.
 
 ---
 

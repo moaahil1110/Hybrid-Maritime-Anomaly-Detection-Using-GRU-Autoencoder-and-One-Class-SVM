@@ -83,3 +83,63 @@ print(json.dumps(response.get_json()))
                             cwd=ROOT, capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stderr[-2000:]
     assert float(result.stdout.strip().splitlines()[-1]) == region["hybrid_threshold"], "MARITIME_REGION was ignored"
+
+    # Fine-tuning with Baltic replay, physics-glitch filtering, validation-only calibration, and regional evaluation
+    local_ft = tmp_path / "local_ft.csv"
+    local_tracks = make_tracks([80] * 15, seed=7).rename(columns={"latitude": "lat", "longitude": "lon"})
+    # Plant one wild speed glitch per vessel to verify training-side physics filtering
+    local_tracks.loc[local_tracks.groupby("mmsi").cumcount() == 20, "speed"] = 29.0
+    local_tracks.to_csv(local_ft, index=False)
+
+    ft_models = tmp_path / "models_ft"
+    ft_env = {**env, "MARITIME_MODEL_DIR": str(ft_models)}
+    run("finetune_autoencoder.py", ft_env, str(local_ft),
+        "--base-model-dir", str(models), "--out-model-dir", str(ft_models),
+        "--epochs", "2", "--batch-size", "64")
+    ft_cfg_noreplay = json.loads((ft_models / "training_config.json").read_text())
+    assert ft_cfg_noreplay["finetune"]["replay_windows"] == 0
+
+    run("finetune_autoencoder.py", ft_env, str(local_ft),
+        "--base-model-dir", str(models), "--out-model-dir", str(ft_models),
+        "--epochs", "2", "--batch-size", "64", "--replay-ratio", "1.0")
+
+    for name in ("gru_encoder.keras", "final_data_scaler.pkl",
+                 "final_autoencoder_model.keras", "training_config.json"):
+        assert (ft_models / name).exists(), name
+    assert (results / "finetune_loss.png").exists()
+
+    ft_cfg = json.loads((ft_models / "training_config.json").read_text())
+    assert ft_cfg["sample_vessels"] == 0.8
+    assert ft_cfg["finetune"]["local_train_vessels"] == 9
+    assert ft_cfg["finetune"]["local_val_vessels"] == 3
+    assert ft_cfg["finetune"]["local_test_vessels"] == 3
+    assert ft_cfg["finetune"]["replay_windows"] > 0
+    assert ft_cfg["finetune"]["dropped_physics_glitches"] >= 1
+
+    consistency_check = f"""
+import joblib, numpy as np, tensorflow as tf
+base_s = joblib.load({str(models / 'final_data_scaler.pkl')!r})
+ft_s = joblib.load({str(ft_models / 'final_data_scaler.pkl')!r})
+np.testing.assert_allclose(base_s.mean_, ft_s.mean_)
+np.testing.assert_allclose(base_s.scale_, ft_s.scale_)
+ae = tf.keras.models.load_model({str(ft_models / 'final_autoencoder_model.keras')!r})
+enc = tf.keras.models.load_model({str(ft_models / 'gru_encoder.keras')!r})
+x = np.zeros((4, 10, 11), dtype=np.float32)
+enc_from_ae = tf.keras.Model(ae.input, ae.get_layer('encoder').output)
+np.testing.assert_allclose(enc.predict(x, verbose=0), enc_from_ae.predict(x, verbose=0), atol=1e-5)
+"""
+    result = subprocess.run([sys.executable, "-c", consistency_check], env=ft_env,
+                            cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+
+    run("train_detector.py", ft_env, "--svm-train-samples", "500", "--eval-samples", "1000")
+    run("calibrate_region.py", ft_env, "testocean", str(local_ft), "--split", "val", "--flag-rate", "0.05")
+    ft_region = json.loads((ft_models / "detector_config.json").read_text())["regions"]["testocean"]
+    assert ft_region["vessels"] == 3 and ft_region["windows"] == 3 * (80 - 1 - 9)
+
+    eval_out = tmp_path / "region_eval.json"
+    run("evaluate_region.py", ft_env, str(local_ft), "--model-dir", str(ft_models), "--out-json", str(eval_out))
+    ev = json.loads(eval_out.read_text())
+    assert ev["normal"]["vessels"] == 3
+    assert "hybrid_baltic" in ev["synthetic_anomalies"] and "hybrid_regional" in ev["synthetic_anomalies"]
+    assert 0.0 <= ev["synthetic_anomalies"]["hybrid_baltic"]["pr_auc"] <= 1.0
