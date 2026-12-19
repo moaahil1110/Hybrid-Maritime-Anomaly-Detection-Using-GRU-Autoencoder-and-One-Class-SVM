@@ -26,8 +26,9 @@ parser.add_argument("csv", type=Path, help="local AIS points in the training CSV
 parser.add_argument("--flag-rate", type=float,
                     help="share of local windows to flag; default: the Baltic validation false-alarm rate")
 parser.add_argument("--split", choices=("all", "val"), default="all",
-                    help="use 'val' when CSV was also used for fine-tuning, to calibrate on unseen validation vessels")
-parser.add_argument("--seed", type=int, help="split_by_vessel seed when --split val (default: config.SEED)")
+                    help="use 'val' when CSV was also used for fine-tuning, to calibrate on held-out validation vessels")
+parser.add_argument("--seed", type=int,
+                    help="split_by_vessel seed when --split val (default: training_config finetune.local_seed or config.SEED)")
 args = parser.parse_args()
 
 import joblib
@@ -40,9 +41,40 @@ from maritime_ad.scoring import hybrid_score, physics_score, reconstruction_scor
 
 config_path = config.MODEL_DIR / config.DETECTOR_CONFIG_FILE
 detector = json.loads(config_path.read_text())
+train_cfg_path = config.MODEL_DIR / config.TRAINING_CONFIG_FILE
+train_cfg = json.loads(train_cfg_path.read_text()) if train_cfg_path.exists() else {}
+ft_meta = train_cfg.get("finetune") or {}
+seed = args.seed if args.seed is not None else ft_meta.get("local_seed", config.SEED)
+
 points = load_ais(args.csv)
 if args.split == "val":
-    _, points, _ = split_by_vessel(points, seed=config.SEED if args.seed is None else args.seed)
+    tr_points, points, te_points = split_by_vessel(points, seed=seed)
+    if (
+        not ft_meta.get("local_train_mmsis")
+        and ft_meta
+        and args.csv.name == ft_meta.get("local_csv")
+        and (
+            tr_points["mmsi"].nunique() != ft_meta.get("local_train_vessels")
+            or points["mmsi"].nunique() != ft_meta.get("local_val_vessels")
+            or te_points["mmsi"].nunique() != ft_meta.get("local_test_vessels")
+        )
+    ):
+        sys.exit(
+            f"Split vessel counts for {args.csv.name} do not match training_config.json; "
+            "refusing to calibrate on a drifted split."
+        )
+
+trained_mmsis = set(ft_meta.get("local_train_mmsis") or [])
+if trained_mmsis:
+    overlap = set(points["mmsi"].unique()) & trained_mmsis
+    if overlap:
+        if args.split == "val":
+            sys.exit(
+                f"Leakage detected: {len(overlap)} validation vessels were used to fine-tune {config.MODEL_DIR}. "
+                "Check --seed or whether the CSV changed after fine-tuning."
+            )
+        points = points[~points["mmsi"].isin(trained_mmsis)].reset_index(drop=True)
+        print(f"Excluded {len(overlap)} vessels that were used for fine-tuning.", flush=True)
 windows, _ = make_windows(motion_features(points))
 if len(windows) < 100:
     sys.exit(f"Only {len(windows)} windows in {args.csv}; record more traffic first")

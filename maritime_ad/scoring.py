@@ -12,12 +12,20 @@ def reconstruction_score(autoencoder, scaled_windows):
     return np.mean((rebuilt[:, -1] - scaled_windows[:, -1]) ** 2, axis=1)
 
 
+def _step_physics_score(points):
+    speed_gap = np.abs(points[..., _SPEED] - points[..., _MOVED])
+    course_gap = points[..., _SPEED] * (1 - points[..., _TRACK_COS]) / 2
+    return speed_gap + course_gap
+
+
 def physics_score(windows):
     """Baseline rule on unscaled windows: m/s by which the last point's report disagrees with its movement."""
-    last = windows[:, -1]
-    speed_gap = np.abs(last[:, _SPEED] - last[:, _MOVED])
-    course_gap = last[:, _SPEED] * (1 - last[:, _TRACK_COS]) / 2
-    return speed_gap + course_gap
+    return _step_physics_score(windows[:, -1])
+
+
+def max_physics_score(windows):
+    """Maximum per-step physics disagreement across all steps in each unscaled window."""
+    return np.max(_step_physics_score(windows), axis=1)
 
 
 def hybrid_score(reconstruction, physics, reconstruction_threshold, physics_threshold):

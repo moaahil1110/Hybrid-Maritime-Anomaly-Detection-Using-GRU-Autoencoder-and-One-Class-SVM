@@ -54,10 +54,18 @@ parser.add_argument("--lr", type=float, default=2e-4, help="Adam learning rate")
 parser.add_argument("--replay-ratio", type=float, default=0.0,
                     help="Baltic training windows replayed per local training window (default 0; e.g. 1.0 or 2.0 to preserve Baltic ranking)")
 parser.add_argument("--physics-cap", type=float, default=None,
-                    help="drop local training windows at or above this physics score in m/s "
+                    help="drop local training windows whose max per-step physics score reaches this cap in m/s "
                          "(default: base detector physics_threshold; 0 disables)")
 parser.add_argument("--seed", type=int, default=config.SEED, help="seed for local vessel split and sampling")
-args = parser.parse_args([] if INTERACTIVE else None)
+parser.add_argument("--overwrite-base", action="store_true",
+                    help="allow writing fine-tuned artifacts back into --base-model-dir")
+args = parser.parse_args([str(config.REPO_ROOT / "data" / "indian_ocean.csv")] if INTERACTIVE else None)
+
+if args.base_model_dir.resolve() == args.out_model_dir.resolve() and not args.overwrite_base:
+    sys.exit(
+        f"Refusing to overwrite base model in place ({args.base_model_dir}). "
+        "Pass a different --base-model-dir / --out-model-dir, or --overwrite-base."
+    )
 
 import joblib
 import matplotlib
@@ -71,7 +79,7 @@ from tensorflow.keras.models import Model
 from tensorflow.keras.optimizers import Adam
 
 from maritime_ad.data import load_ais, make_windows, motion_features, sample_vessels, scale_windows, split_by_vessel
-from maritime_ad.scoring import physics_score
+from maritime_ad.scoring import max_physics_score
 
 np.random.seed(args.seed)
 tf.random.set_seed(args.seed)
@@ -82,6 +90,9 @@ config.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 base_train_cfg = json.loads((args.base_model_dir / config.TRAINING_CONFIG_FILE).read_text())
 det_cfg_path = args.base_model_dir / config.DETECTOR_CONFIG_FILE
 base_det_cfg = json.loads(det_cfg_path.read_text()) if det_cfg_path.exists() else {}
+if args.physics_cap is None and "physics_threshold" not in base_det_cfg:
+    print(f"WARNING: {det_cfg_path} missing or lacks physics_threshold; "
+          "glitch filtering disabled (pass --physics-cap to set one).", file=sys.stderr)
 physics_cap = args.physics_cap if args.physics_cap is not None else base_det_cfg.get("physics_threshold", 0.0)
 
 scaler = joblib.load(args.base_model_dir / config.SCALER_FILE)
@@ -104,7 +115,7 @@ if len(X_loc_train) == 0 or len(X_loc_val) == 0:
 raw_loc_train = len(X_loc_train)
 dropped_glitches = 0
 if physics_cap and physics_cap > 0:
-    clean = physics_score(X_loc_train) < physics_cap
+    clean = max_physics_score(X_loc_train) < physics_cap
     dropped_glitches = int((~clean).sum())
     X_loc_train = X_loc_train[clean]
     if len(X_loc_train) == 0:
@@ -189,10 +200,13 @@ updated_cfg["finetune"] = {
     "local_train_vessels": int(loc_train["mmsi"].nunique()),
     "local_val_vessels": int(loc_val["mmsi"].nunique()),
     "local_test_vessels": int(loc_test["mmsi"].nunique()),
+    "local_train_mmsis": sorted(int(m) for m in loc_train["mmsi"].unique()),
+    "local_val_mmsis": sorted(int(m) for m in loc_val["mmsi"].unique()),
     "local_train_windows": int(len(S_loc_train)),
     "local_val_windows": int(len(S_loc_val)),
     "dropped_physics_glitches": dropped_glitches,
     "physics_cap": float(physics_cap) if physics_cap else 0.0,
+    "physics_filter_scope": "all_steps",
     "replay_ratio": float(args.replay_ratio),
     "replay_windows": int(replay_windows),
     "lr": float(args.lr),
