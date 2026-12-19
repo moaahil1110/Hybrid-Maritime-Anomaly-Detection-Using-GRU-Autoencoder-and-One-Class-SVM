@@ -16,7 +16,7 @@ Data discipline:
   - Reuses the exact Baltic train/val vessel split from base training_config.json.
 
 Input:
-  Base model folder (--base-model-dir, default MARITIME_MODEL_DIR)
+  Base model folder (--base-model-dir, default models/baltic-base)
   Local AIS CSV in the training format (from scripts/fetch_openwaters.py)
   Baltic CSV at MARITIME_DATA_CSV (only read when --replay-ratio > 0)
 Output, in --out-model-dir (default MARITIME_MODEL_DIR):
@@ -44,8 +44,8 @@ from maritime_ad import config
 
 parser = argparse.ArgumentParser(description="Fine-tune the GRU autoencoder on local AIS traffic.")
 parser.add_argument("local_csv", type=Path, help="local AIS CSV in the training format")
-parser.add_argument("--base-model-dir", type=Path, default=config.MODEL_DIR,
-                    help="folder containing the pretrained Baltic model")
+parser.add_argument("--base-model-dir", type=Path, default=config.REPO_ROOT / "models" / "baltic-base",
+                    help="folder containing the pretrained Baltic model (default: models/baltic-base)")
 parser.add_argument("--out-model-dir", type=Path, default=config.MODEL_DIR,
                     help="folder where the fine-tuned model will be written")
 parser.add_argument("--epochs", type=int, default=40, help="maximum fine-tuning epochs")

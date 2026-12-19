@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 import pandas as pd
 
 from conftest import make_tracks
+from maritime_ad.data import load_ais, split_by_vessel
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -188,7 +189,26 @@ np.testing.assert_allclose(enc.predict(x, verbose=0), enc_from_ae.predict(x, ver
     run("evaluate_region.py", ft_env, str(drifted_csv), "--model-dir", str(ft_models),
         "--exclude-csv", str(local_ft), "--out-json", str(eval_split_excl))
     ev_split = json.loads(eval_split_excl.read_text())
-    assert 1 <= ev_split["normal"]["vessels"] <= 6
+    ex_tr, ex_va, _ = split_by_vessel(load_ais(local_ft), seed=19)
+    excluded_mmsis = set(ex_tr["mmsi"].unique()) | set(ex_va["mmsi"].unique())
+    _, dr_va, dr_te = split_by_vessel(load_ais(drifted_csv), seed=19)
+    expected_test_vessels = len(set(dr_te["mmsi"].unique()) - excluded_mmsis)
+    assert ev_split["normal"]["vessels"] == expected_test_vessels
+
+    # Empty df_val after exclusion must not crash motion_features (regional threshold simply omitted)
+    eval_empty_val = tmp_path / "region_eval_empty_val.json"
+    run("evaluate_region.py", ft_env, str(local_ft), "--model-dir", str(ft_models),
+        "--exclude-csv", str(local_ft), "--out-json", str(eval_empty_val))
+    ev_no_val = json.loads(eval_empty_val.read_text())
+    assert ev_no_val["normal"]["vessels"] == 3
+    assert "regional_threshold_from_val" not in ev_no_val["normal"]
+
+    # Empty df_test after exclusion must exit cleanly, not crash in motion_features
+    all_excl = tmp_path / "all_excl.csv"
+    local_tracks[local_tracks["mmsi"].isin(excluded_mmsis)].to_csv(all_excl, index=False)
+    res_empty = run("evaluate_region.py", ft_env, str(all_excl), "--model-dir", str(ft_models),
+                    "--all-vessels", "--exclude-csv", str(local_ft), expect_ok=False)
+    assert "No held-out test vessels" in res_empty.stderr
 
 
 def test_fetch_openwaters_multibox_resume_and_error_handling(tmp_path):
@@ -206,6 +226,10 @@ def test_fetch_openwaters_multibox_resume_and_error_handling(tmp_path):
                 bbox = qs.get("bbox", [""])[0]
                 if bbox == "forbid":
                     self.send_response(403)
+                    self.end_headers()
+                    return
+                if bbox == "missing":
+                    self.send_response(404)
                     self.end_headers()
                     return
                 by_box = {
@@ -266,6 +290,10 @@ def test_fetch_openwaters_multibox_resume_and_error_handling(tmp_path):
         requests_seen.clear()
         run("fetch_openwaters.py", env, str(tmp_path / "err.csv"), "--bbox", "forbid", expect_ok=False)
         assert len(requests_seen) == 1
+
+        # 404 on /vessels must exit cleanly with a message rather than TypeError
+        res_404 = run("fetch_openwaters.py", env, str(tmp_path / "err404.csv"), "--bbox", "missing", expect_ok=False)
+        assert "returned 404" in res_404.stderr
     finally:
         server.shutdown()
         server.server_close()

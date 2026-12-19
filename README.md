@@ -151,7 +151,7 @@ MARITIME_REGION=south-india python app/api.py
 
 `calibrate_region.py` scores every local window and sets the threshold so the same share of windows is flagged as on the Baltic validation set (0.6%), assuming nearly all local traffic is normal. Pass `--flag-rate` to choose another share. The model and the two score thresholds stay as trained. `/health` shows the region and threshold in use.
 
-For south India and Sri Lanka (box `5,72,15,82`, a week to 15 December 2026, 343 ships, 10,503 windows), the Baltic threshold flags 1.9% of windows and the regional threshold is 1.85. Calibrated on half the ships and checked on the other half (20 random splits), it flags 0.65% of the held-out windows, against 1.75% at the Baltic threshold. There are no labelled anomalies for this area, so its effect on recall is unmeasured; the DTU results below show the usual trade-off.
+With the Baltic model, for south India and Sri Lanka (box `5,72,15,82`, a week to 15 December 2026, 343 ships, 10,503 windows), the Baltic threshold flags 1.9% of windows and the regional threshold is 1.85. Calibrated on half the ships and checked on the other half (20 random splits), it flags 0.65% of the held-out windows, against 1.75% at the Baltic threshold. There are no labelled anomalies for this area, so its effect on recall is unmeasured; the DTU results below show the usual trade-off.
 
 ### Fine-tuning on local traffic
 
@@ -238,12 +238,12 @@ With 24 abnormal tracks from one day, each one moves recall by about 4 points.
 
 We downloaded a week of Open Waters tracks (12–19 December 2026) across three boxes — South India/Sri Lanka (`5,72,15,82`), Mumbai/Arabian Sea (`15,66,25,76`), and Malacca/Singapore Strait (`-2,97,8,107`) — giving 1,461 clean vessels split 60/20/20 by vessel (876 train / 93,835 windows after dropping 1,004 last-step physics glitches, 292 validation / 30,676 windows, 293 held-out test / 28,741 windows).
 
-Four 40-epoch fine-tuning variants were compared on Colab T4 High-RAM (`lr=2e-4` with Baltic replay ratios `0`, `1`, `2`, plus `lr=5e-5` with `1:1` replay) and selected strictly on validation metrics. Local-only fine-tuning (`--replay-ratio 0`, `lr=2e-4`) won cleanly on validation (Indian Ocean synthetic hybrid PR-AUC 0.707 → 0.776; Baltic validation F1 0.889 → 0.894). Held-out test results across all four datasets:
+Four 40-epoch fine-tuning variants were compared on Colab T4 High-RAM (`lr=2e-4` with Baltic replay ratios `0`, `1`, `2`, plus `lr=5e-5` with `1:1` replay) and selected strictly on validation metrics. Local-only fine-tuning (`--replay-ratio 0`, `lr=2e-4`) won on validation (Indian Ocean synthetic hybrid PR-AUC 0.707 → 0.776 and Baltic validation F1 0.889 → 0.894, with a small dip in Baltic validation PR-AUC 0.935 → 0.932 and Indian Ocean course-spoof recall 81.1% → 79.7%). Held-out test results across all four datasets:
 
 | Evaluation (Hybrid score, Baltic threshold unless noted) | Baltic base | Fine-tuned (`replay=0`, `lr=2e-4`) | Fine-tuned (`replay=2`, `lr=2e-4`) |
 |---|---|---|---|
 | **Indian Ocean test** (293 ships) — normal windows flagged | 3.38% | **2.63%** | 3.37% |
-| **Indian Ocean test** — synthetic PR-AUC / F1 / course-spoof recall | 0.827 / 0.634 / **59.4%** | **0.872 / 0.683** / 52.6% | 0.840 / 0.636 / **60.9%** |
+| **Indian Ocean test** — synthetic PR-AUC / F1 / course-spoof recall | 0.827 / 0.634 / 59.4% | **0.872 / 0.683** / 52.6% | 0.840 / 0.636 / **60.9%** |
 | **Indian Ocean test** (regional val threshold) — F1 / Recall / course-spoof | 0.674 / 54.4% / 0.0% | **0.737 / 62.4%** / 0.0% | 0.730 / 61.9% / 0.0% |
 | **South India** (143 ships unseen in train/val*) — normal flagged / F1 | 1.35% / 0.866 | **0.93% / 0.905** | 1.52% / 0.854 |
 | **Baltic test** (367 ships) — PR-AUC / F1 / FAR | **0.908** / 0.855 / **0.89%** | 0.890 / **0.856** / 0.92% | 0.907 / 0.853 / 0.96% |

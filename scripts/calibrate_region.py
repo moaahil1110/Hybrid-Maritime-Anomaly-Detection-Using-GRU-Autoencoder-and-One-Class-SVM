@@ -54,13 +54,14 @@ if args.split == "val":
         and ft_meta
         and args.csv.name == ft_meta.get("local_csv")
         and (
-            tr_points["mmsi"].nunique() != ft_meta.get("local_train_vessels")
+            (ft_meta.get("local_seed") is not None and seed != ft_meta["local_seed"])
+            or tr_points["mmsi"].nunique() != ft_meta.get("local_train_vessels")
             or points["mmsi"].nunique() != ft_meta.get("local_val_vessels")
             or te_points["mmsi"].nunique() != ft_meta.get("local_test_vessels")
         )
     ):
         sys.exit(
-            f"Split vessel counts for {args.csv.name} do not match training_config.json; "
+            f"Split seed or vessel counts for {args.csv.name} do not match training_config.json; "
             "refusing to calibrate on a drifted split."
         )
 
@@ -71,10 +72,12 @@ if trained_mmsis:
         if args.split == "val":
             sys.exit(
                 f"Leakage detected: {len(overlap)} validation vessels were used to fine-tune {config.MODEL_DIR}. "
-                "Check --seed or whether the CSV changed after fine-tuning."
+                "Check --seed, whether you passed a different CSV, or whether the CSV changed after fine-tuning."
             )
         points = points[~points["mmsi"].isin(trained_mmsis)].reset_index(drop=True)
         print(f"Excluded {len(overlap)} vessels that were used for fine-tuning.", flush=True)
+if len(points) == 0:
+    sys.exit(f"No non-training vessels remain in {args.csv}; record more traffic first")
 windows, _ = make_windows(motion_features(points))
 if len(windows) < 100:
     sys.exit(f"Only {len(windows)} windows in {args.csv}; record more traffic first")

@@ -103,16 +103,19 @@ elif (
     and ft_meta
     and args.csv.name == ft_meta.get("local_csv")
     and (
-        df_train["mmsi"].nunique() != ft_meta.get("local_train_vessels")
+        (ft_meta.get("local_seed") is not None and seed != ft_meta["local_seed"])
+        or df_train["mmsi"].nunique() != ft_meta.get("local_train_vessels")
         or df_val["mmsi"].nunique() != ft_meta.get("local_val_vessels")
         or df_test["mmsi"].nunique() != ft_meta.get("local_test_vessels")
     )
 ):
     sys.exit(
-        f"Split vessel counts for {args.csv.name} do not match training_config.json in {args.model_dir}; "
+        f"Split seed or vessel counts for {args.csv.name} do not match training_config.json in {args.model_dir}; "
         "refusing to evaluate a drifted split."
     )
 
+if len(df_test) == 0:
+    sys.exit(f"No held-out test vessels left in {args.csv}")
 X_clean, _ = make_windows(motion_features(df_test))
 if len(X_clean) == 0:
     sys.exit(f"No held-out test windows in {args.csv}")
@@ -124,7 +127,7 @@ target_far = detector["validation"]["false_alarm_rate"]
 
 # Calibrate regional threshold strictly on held-out val vessels (when available)
 reg_t = None
-if df_val is not None:
+if df_val is not None and len(df_val) > 0:
     X_val, _ = make_windows(motion_features(df_val))
     if len(X_val) > 0:
         val_rec = reconstruction_score(autoencoder, scale_windows(X_val, scaler))
