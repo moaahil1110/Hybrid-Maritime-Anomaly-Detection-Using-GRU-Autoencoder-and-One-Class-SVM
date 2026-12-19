@@ -1,19 +1,29 @@
 """End-to-end run of both training scripts on a tiny synthetic dataset (about a minute)."""
+import http.server
 import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import pandas as pd
 
 from conftest import make_tracks
+from maritime_ad.data import load_ais, split_by_vessel
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def run(script, env, *args):
+def run(script, env, *args, expect_ok=True):
     result = subprocess.run([sys.executable, str(ROOT / "scripts" / script), *args],
                             env=env, capture_output=True, text=True, timeout=600)
-    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    if expect_ok:
+        assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    else:
+        assert result.returncode != 0, "expected script to fail but it exited 0"
+    return result
 
 
 def test_training_scripts_produce_api_artifacts(tmp_path):
@@ -83,3 +93,207 @@ print(json.dumps(response.get_json()))
                             cwd=ROOT, capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stderr[-2000:]
     assert float(result.stdout.strip().splitlines()[-1]) == region["hybrid_threshold"], "MARITIME_REGION was ignored"
+
+    # Fine-tuning with Baltic replay, physics-glitch filtering, validation-only calibration, and regional evaluation
+    local_ft = tmp_path / "local_ft.csv"
+    local_tracks = make_tracks([80] * 15, seed=7).rename(columns={"latitude": "lat", "longitude": "lon"})
+    # Plant one wild speed glitch per vessel to verify training-side physics filtering
+    local_tracks.loc[local_tracks.groupby("mmsi").cumcount() == 20, "speed"] = 29.0
+    local_tracks.to_csv(local_ft, index=False)
+
+    ft_models = tmp_path / "models_ft"
+    ft_env = {**env, "MARITIME_MODEL_DIR": str(ft_models)}
+    # Refuses accidental in-place overwrite of base model without --overwrite-base
+    run("finetune_autoencoder.py", env, str(local_ft),
+        "--base-model-dir", str(models), "--out-model-dir", str(models),
+        "--epochs", "1", expect_ok=False)
+
+    run("finetune_autoencoder.py", ft_env, str(local_ft),
+        "--base-model-dir", str(models), "--out-model-dir", str(ft_models),
+        "--epochs", "2", "--batch-size", "64", "--seed", "19")
+    ft_cfg_noreplay = json.loads((ft_models / "training_config.json").read_text())
+    assert ft_cfg_noreplay["finetune"]["replay_windows"] == 0
+    assert ft_cfg_noreplay["finetune"]["local_seed"] == 19
+
+    run("finetune_autoencoder.py", ft_env, str(local_ft),
+        "--base-model-dir", str(models), "--out-model-dir", str(ft_models),
+        "--epochs", "2", "--batch-size", "64", "--replay-ratio", "1.0", "--seed", "19")
+
+    for name in ("gru_encoder.keras", "final_data_scaler.pkl",
+                 "final_autoencoder_model.keras", "training_config.json"):
+        assert (ft_models / name).exists(), name
+    assert (results / "finetune_loss.png").exists()
+
+    ft_cfg = json.loads((ft_models / "training_config.json").read_text())
+    assert ft_cfg["sample_vessels"] == 0.8
+    assert ft_cfg["finetune"]["local_train_vessels"] == 9
+    assert ft_cfg["finetune"]["local_val_vessels"] == 3
+    assert ft_cfg["finetune"]["local_test_vessels"] == 3
+    assert len(ft_cfg["finetune"]["local_train_mmsis"]) == 9
+    assert len(ft_cfg["finetune"]["local_val_mmsis"]) == 3
+    assert not (set(ft_cfg["finetune"]["local_train_mmsis"]) & set(ft_cfg["finetune"]["local_val_mmsis"]))
+    assert ft_cfg["finetune"]["replay_windows"] > 0
+    assert ft_cfg["finetune"]["physics_filter_scope"] == "all_steps"
+    # Each of the 9 training vessels has 1 interior glitch that touches 10 windows
+    assert ft_cfg["finetune"]["dropped_physics_glitches"] >= 9 * 10
+
+    consistency_check = f"""
+import joblib, numpy as np, tensorflow as tf
+base_s = joblib.load({str(models / 'final_data_scaler.pkl')!r})
+ft_s = joblib.load({str(ft_models / 'final_data_scaler.pkl')!r})
+np.testing.assert_allclose(base_s.mean_, ft_s.mean_)
+np.testing.assert_allclose(base_s.scale_, ft_s.scale_)
+base_ae = tf.keras.models.load_model({str(models / 'final_autoencoder_model.keras')!r})
+ae = tf.keras.models.load_model({str(ft_models / 'final_autoencoder_model.keras')!r})
+assert any(not np.allclose(a, b) for a, b in zip(base_ae.get_weights(), ae.get_weights())), "weights did not change"
+enc = tf.keras.models.load_model({str(ft_models / 'gru_encoder.keras')!r})
+x = np.zeros((4, 10, 11), dtype=np.float32)
+enc_from_ae = tf.keras.Model(ae.input, ae.get_layer('encoder').output)
+np.testing.assert_allclose(enc.predict(x, verbose=0), enc_from_ae.predict(x, verbose=0), atol=1e-5)
+"""
+    result = subprocess.run([sys.executable, "-c", consistency_check], env=ft_env,
+                            cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+
+    run("train_detector.py", ft_env, "--svm-train-samples", "500", "--eval-samples", "1000")
+    # Infers local_seed=19 automatically from training_config.json
+    run("calibrate_region.py", ft_env, "testocean", str(local_ft), "--split", "val", "--flag-rate", "0.05")
+    ft_region = json.loads((ft_models / "detector_config.json").read_text())["regions"]["testocean"]
+    assert ft_region["vessels"] == 3 and ft_region["windows"] == 3 * (80 - 1 - 9)
+
+    # Leakage guards: wrong seed or appended vessels must fail loudly
+    run("calibrate_region.py", ft_env, "badseed", str(local_ft), "--split", "val", "--seed", "99", expect_ok=False)
+    run("evaluate_region.py", ft_env, str(local_ft), "--model-dir", str(ft_models), "--seed", "99", expect_ok=False)
+    drifted_csv = tmp_path / "local_ft_drifted.csv"
+    extra = make_tracks([80] * 3, seed=77).rename(columns={"latitude": "lat", "longitude": "lon"})
+    extra["mmsi"] += 900_000
+    pd.concat([local_tracks, extra], ignore_index=True).to_csv(drifted_csv, index=False)
+    run("evaluate_region.py", ft_env, str(drifted_csv), "--model-dir", str(ft_models), expect_ok=False)
+
+    eval_out = tmp_path / "region_eval.json"
+    run("evaluate_region.py", ft_env, str(local_ft), "--model-dir", str(ft_models), "--out-json", str(eval_out))
+    ev = json.loads(eval_out.read_text())
+    assert ev["normal"]["vessels"] == 3
+    assert "hybrid_baltic" in ev["synthetic_anomalies"] and "hybrid_regional" in ev["synthetic_anomalies"]
+    assert 0.0 <= ev["synthetic_anomalies"]["hybrid_baltic"]["pr_auc"] <= 1.0
+
+    # --all-vessels --exclude-csv keeps only unseen vessels (3 test + 3 extra = 6)
+    eval_excl_out = tmp_path / "region_eval_excl.json"
+    run("evaluate_region.py", ft_env, str(drifted_csv), "--model-dir", str(ft_models),
+        "--all-vessels", "--exclude-csv", str(local_ft), "--out-json", str(eval_excl_out))
+    ev_excl = json.loads(eval_excl_out.read_text())
+    assert ev_excl["normal"]["vessels"] == 6
+
+    # --exclude-csv without --all-vessels filters both val and test cleanly without leakage
+    eval_split_excl = tmp_path / "region_eval_split_excl.json"
+    run("evaluate_region.py", ft_env, str(drifted_csv), "--model-dir", str(ft_models),
+        "--exclude-csv", str(local_ft), "--out-json", str(eval_split_excl))
+    ev_split = json.loads(eval_split_excl.read_text())
+    ex_tr, ex_va, _ = split_by_vessel(load_ais(local_ft), seed=19)
+    excluded_mmsis = set(ex_tr["mmsi"].unique()) | set(ex_va["mmsi"].unique())
+    _, dr_va, dr_te = split_by_vessel(load_ais(drifted_csv), seed=19)
+    expected_test_vessels = len(set(dr_te["mmsi"].unique()) - excluded_mmsis)
+    assert ev_split["normal"]["vessels"] == expected_test_vessels
+
+    # Empty df_val after exclusion must not crash motion_features (regional threshold simply omitted)
+    eval_empty_val = tmp_path / "region_eval_empty_val.json"
+    run("evaluate_region.py", ft_env, str(local_ft), "--model-dir", str(ft_models),
+        "--exclude-csv", str(local_ft), "--out-json", str(eval_empty_val))
+    ev_no_val = json.loads(eval_empty_val.read_text())
+    assert ev_no_val["normal"]["vessels"] == 3
+    assert "regional_threshold_from_val" not in ev_no_val["normal"]
+
+    # Empty df_test after exclusion must exit cleanly, not crash in motion_features
+    all_excl = tmp_path / "all_excl.csv"
+    local_tracks[local_tracks["mmsi"].isin(excluded_mmsis)].to_csv(all_excl, index=False)
+    res_empty = run("evaluate_region.py", ft_env, str(all_excl), "--model-dir", str(ft_models),
+                    "--all-vessels", "--exclude-csv", str(local_ft), expect_ok=False)
+    assert "No held-out test vessels" in res_empty.stderr
+
+
+def test_fetch_openwaters_multibox_resume_and_error_handling(tmp_path):
+    requests_seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            requests_seen.append((parsed.path, qs))
+            if parsed.path == "/v1/vessels":
+                bbox = qs.get("bbox", [""])[0]
+                if bbox == "forbid":
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if bbox == "missing":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                by_box = {
+                    "-2,97,8,107": [100000001, 100000002, 100000003],
+                    "5,72,15,82": [100000002, 100000004],  # 100000002 duplicates box 1
+                }
+                feats = [{"properties": {"mmsi": m}} for m in by_box[bbox]]
+                body = json.dumps({"features": feats}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed.path.startswith("/v1/vessels/") and parsed.path.endswith("/track"):
+                mmsi = int(parsed.path.split("/")[3])
+                if mmsi == 100000003:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                payload = {
+                    "properties": {
+                        "points": 2,
+                        "times": ["2026-12-19T00:00:00Z", "2026-12-19T00:10:00Z"],
+                        "sog": [10.0, 10.0],
+                        "cog": [90.0, 90.0],
+                        "heading": [90.0, 90.0],
+                    },
+                    "geometry": {"type": "LineString", "coordinates": [[80.0, 10.0], [80.03, 10.0]]},
+                }
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env = {**os.environ, "OPENWATERS_API": f"http://127.0.0.1:{server.server_port}/v1", "OPENWATERS_RPM": "60000"}
+        out = tmp_path / "fetched.csv"
+        run("fetch_openwaters.py", env, str(out), "--bbox=-2,97,8,107", "--bbox", "5,72,15,82")
+        df = pd.read_csv(out)
+        assert sorted(df["mmsi"].unique().tolist()) == [100000001, 100000002, 100000004]
+        assert len(df) == 6
+
+        # Resume must make zero track requests for already-fetched MMSIs (only the 404 MMSI is re-queried)
+        requests_seen.clear()
+        run("fetch_openwaters.py", env, str(out), "--bbox=-2,97,8,107", "--bbox", "5,72,15,82", "--resume")
+        track_reqs = [p for p, _ in requests_seen if p.endswith("/track")]
+        assert track_reqs == ["/v1/vessels/100000003/track"]
+        assert len(pd.read_csv(out)) == 6
+
+        # 403 must fail immediately without retrying 5 times
+        requests_seen.clear()
+        run("fetch_openwaters.py", env, str(tmp_path / "err.csv"), "--bbox", "forbid", expect_ok=False)
+        assert len(requests_seen) == 1
+
+        # 404 on /vessels must exit cleanly with a message rather than TypeError
+        res_404 = run("fetch_openwaters.py", env, str(tmp_path / "err404.csv"), "--bbox", "missing", expect_ok=False)
+        assert "returned 404" in res_404.stderr
+    finally:
+        server.shutdown()
+        server.server_close()

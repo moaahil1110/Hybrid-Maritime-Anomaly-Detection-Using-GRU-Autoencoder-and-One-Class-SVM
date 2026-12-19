@@ -15,6 +15,7 @@ from maritime_ad.data import (
     scale_windows,
     split_by_vessel,
 )
+from maritime_ad.scoring import max_physics_score, physics_score
 from conftest import make_tracks, straight_track
 
 
@@ -139,3 +140,14 @@ def test_scale_windows_matches_point_scaling():
     scaled = scale_windows(X, scaler)
     assert scaled.shape == X.shape and scaled.dtype == np.float32
     np.testing.assert_allclose(scaled[3], scaler.transform(X[3]), rtol=1e-5, atol=1e-5)
+
+
+def test_max_physics_score_catches_interior_step_glitches():
+    df = straight_track(25, speed=5.0)
+    df.loc[12, "speed"] = 28.0  # interior glitch: enters every step 0..9 across 10 windows
+    X, _ = windows(df)
+    last_scores = physics_score(X)
+    max_scores = max_physics_score(X)
+    assert (last_scores >= 10.0).sum() == 1
+    assert (max_scores >= 10.0).sum() == 10
+    assert (max_scores >= last_scores).all()

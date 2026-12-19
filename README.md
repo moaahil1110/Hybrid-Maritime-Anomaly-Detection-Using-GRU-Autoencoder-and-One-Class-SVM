@@ -62,9 +62,11 @@ pip install -r requirements.txt
 ```
 scripts/
   train_autoencoder.py         # trains the Bidirectional GRU autoencoder and the scaler
+  finetune_autoencoder.py      # fine-tunes the autoencoder on local traffic (optional Baltic replay)
   train_detector.py            # sets the detection thresholds and evaluates every score
   fetch_openwaters.py          # downloads a week of local vessel tracks from Open Waters
   calibrate_region.py          # sets a regional alert threshold from those tracks
+  evaluate_region.py           # evaluates a model on held-out regional vessels and synthetic anomalies
 maritime_ad/                   # shared code: paths, data loading, windowing, anomaly injection
 app/
   api.py                       # Flask API: hybrid of reconstruction error and the physics rule (port 5002)
@@ -149,7 +151,23 @@ MARITIME_REGION=south-india python app/api.py
 
 `calibrate_region.py` scores every local window and sets the threshold so the same share of windows is flagged as on the Baltic validation set (0.6%), assuming nearly all local traffic is normal. Pass `--flag-rate` to choose another share. The model and the two score thresholds stay as trained. `/health` shows the region and threshold in use.
 
-For south India and Sri Lanka (box `5,72,15,82`, a week to 15 December 2026, 343 ships, 10,503 windows), the Baltic threshold flags 1.9% of windows and the regional threshold is 1.85. Calibrated on half the ships and checked on the other half (20 random splits), it flags 0.65% of the held-out windows, against 1.75% at the Baltic threshold. There are no labelled anomalies for this area, so its effect on recall is unmeasured; the DTU results below show the usual trade-off.
+With the Baltic model, for south India and Sri Lanka (box `5,72,15,82`, a week to 15 December 2026, 343 ships, 10,503 windows), the Baltic threshold flags 1.9% of windows and the regional threshold is 1.85. Calibrated on half the ships and checked on the other half (20 random splits), it flags 0.65% of the held-out windows, against 1.75% at the Baltic threshold. There are no labelled anomalies for this area, so its effect on recall is unmeasured; the DTU results below show the usual trade-off.
+
+### Fine-tuning on local traffic
+
+Raising the threshold alone can hurt recall severely in regions with slower coastal traffic. Instead, you can fine-tune all 7,947 autoencoder weights on a larger local sample (keeping the base `StandardScaler` fixed and dropping local training windows that contain a physics-breaking GPS glitch at any step):
+
+```bash
+cp -r models/latest-model models/baltic-base
+python scripts/fetch_openwaters.py data/indian_ocean.csv \
+  --bbox 5,72,15,82 --bbox 15,66,25,76 --bbox=-2,97,8,107 --max-per-box 600 --resume
+python scripts/finetune_autoencoder.py data/indian_ocean.csv --base-model-dir models/baltic-base
+python scripts/train_detector.py
+python scripts/calibrate_region.py indian-ocean data/indian_ocean.csv --split val
+python scripts/evaluate_region.py data/indian_ocean.csv
+```
+
+Use `--bbox=-2,97,8,107` (with `=`) for boxes starting with a negative coordinate so Python's argument parser does not treat it as a flag. Pass `--replay-ratio 1.0` or `2.0` to mix Baltic training windows back into each epoch if preserving Baltic/European ranking matters more than Indian Ocean adaptation. Use `--split val` with `calibrate_region.py` to calibrate on the held-out validation vessels (excluded from gradient updates, though used for early stopping).
 
 ---
 
@@ -215,6 +233,29 @@ A regional threshold trades some of that recall for fewer false alarms. Averaged
 | Regional, 0.2% of windows flagged (2.02) | 2.3% | 0.44 | 0.60 |
 
 With 24 abnormal tracks from one day, each one moves recall by about 4 points.
+
+### Indian Ocean fine-tuning
+
+We downloaded a week of Open Waters tracks (12–19 December 2026) across three boxes — South India/Sri Lanka (`5,72,15,82`), Mumbai/Arabian Sea (`15,66,25,76`), and Malacca/Singapore Strait (`-2,97,8,107`) — giving 1,461 clean vessels split 60/20/20 by vessel (876 train / 93,835 windows after dropping 1,004 last-step physics glitches, 292 validation / 30,676 windows, 293 held-out test / 28,741 windows).
+
+Four 40-epoch fine-tuning variants were compared on Colab T4 High-RAM (`lr=2e-4` with Baltic replay ratios `0`, `1`, `2`, plus `lr=5e-5` with `1:1` replay) and selected strictly on validation metrics. Local-only fine-tuning (`--replay-ratio 0`, `lr=2e-4`) won on validation (Indian Ocean synthetic hybrid PR-AUC 0.707 → 0.776 and Baltic validation F1 0.889 → 0.894, with a small dip in Baltic validation PR-AUC 0.935 → 0.932 and Indian Ocean course-spoof recall 81.1% → 79.7%). Held-out test results across all four datasets:
+
+| Evaluation (Hybrid score, Baltic threshold unless noted) | Baltic base | Fine-tuned (`replay=0`, `lr=2e-4`) | Fine-tuned (`replay=2`, `lr=2e-4`) |
+|---|---|---|---|
+| **Indian Ocean test** (293 ships) — normal windows flagged | 3.38% | **2.63%** | 3.37% |
+| **Indian Ocean test** — synthetic PR-AUC / F1 / course-spoof recall | 0.827 / 0.634 / 59.4% | **0.872 / 0.683** / 52.6% | 0.840 / 0.636 / **60.9%** |
+| **Indian Ocean test** (regional val threshold) — F1 / Recall / course-spoof | 0.674 / 54.4% / 0.0% | **0.737 / 62.4%** / 0.0% | 0.730 / 61.9% / 0.0% |
+| **South India** (143 ships unseen in train/val*) — normal flagged / F1 | 1.35% / 0.866 | **0.93% / 0.905** | 1.52% / 0.854 |
+| **Baltic test** (367 ships) — PR-AUC / F1 / FAR | **0.908** / 0.855 / **0.89%** | 0.890 / **0.856** / 0.92% | 0.907 / 0.853 / 0.96% |
+| **DTU Danish waters** (24 real abnormal) — PR-AUC / Caught / Flagged / F1 | 0.486 / **20/24** / 14.8% / 0.44 | 0.447 / 18/24 / **10.9%** / **0.47** | **0.491** / **20/24** / 14.8% / 0.44 |
+
+*\*53 of the 143 South India ships also appear in the Indian Ocean test split (90 are outside `indian_ocean.csv` completely), so those two rows are not independent.*
+
+**Trade-offs and caveats:**
+- **Adaptation vs. forgetting:** Local-only fine-tuning (`replay=0`) cuts held-out Indian Ocean false alarms by 22% (31% on the 143 South India ships) and raises synthetic Indian Ocean PR-AUC (+4.4 points) and F1 (+5.0 points) while keeping Baltic F1 unchanged (0.856). The cost is forgetting in European waters: Baltic PR-AUC drops 1.8 points (0.908 → 0.890) and DTU real-label PR-AUC drops 3.9 points (0.486 → 0.447; ROC-AUC 0.856 → 0.852; 18/24 caught vs 20/24, even though DTU F1 rises 0.44 → 0.47 from fewer false alarms).
+- **Replay variants:** `2:1` replay (`lr=2e-4`) matches the base on DTU (20/24, PR-AUC 0.491) and nearly matches Baltic PR-AUC (0.907), while giving smaller Indian Ocean gains (PR-AUC 0.827 → 0.840, regional F1 0.674 → 0.730, Baltic-threshold flag rate flat at 3.37%). `1:1` replay (`lr=2e-4`) drops to 19/24 on DTU (Baltic F1 0.851), and `1:1` at `lr=5e-5` lowers Baltic F1 to 0.836.
+- **Physics rule and regional threshold:** On Indian Ocean synthetic anomalies, the physics rule alone still achieves a higher F1 (0.780, 1.22% normal flagged) than the fine-tuned hybrid (0.683, 2.63%), but catches only 27.8% of course spoofs vs 52.6% for the fine-tuned hybrid. At the validation-calibrated regional threshold (`3.30` fine-tuned, `3.77` base), course-spoof recall falls to 0% for every model.
+- **Experimental limits:** There are no real labelled Indian Ocean anomalies, results come from a single training and injection seed, and `ft_r0_lr2e4` reached its best validation loss at epoch 40 of 40 (so it may not have fully converged). The Colab runs above filtered last-step physics glitches (1,004 windows); `finetune_autoencoder.py` was subsequently tightened to drop windows with a physics glitch at *any* of the 10 steps (5,441 windows on the same split).
 
 ---
 
