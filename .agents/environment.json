@@ -1,0 +1,3 @@
+{
+  "install": "set -euo pipefail; [ -x .venv/bin/python ] || python3 -m venv .venv; UV=$(command -v uv || ([ -x /opt/pipx/bin/uv ] && echo /opt/pipx/bin/uv) || true); if [ -n \"$UV\" ]; then \"$UV\" pip install --python .venv/bin/python -r requirements.txt; else .venv/bin/pip install --no-input --upgrade pip && .venv/bin/pip install --no-input -r requirements.txt; fi; touch ~/.bashrc; sed -i '/case \\$- in/,/esac/d' ~/.bashrc 2>/dev/null || true; VENV_LINE=\"export PATH=\\\"$PWD/.venv/bin:\\$PATH\\\"\"; grep -qxF \"$VENV_LINE\" ~/.bashrc || echo \"$VENV_LINE\" >> ~/.bashrc"
+}
