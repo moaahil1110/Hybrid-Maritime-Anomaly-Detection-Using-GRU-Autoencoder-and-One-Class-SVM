@@ -3,7 +3,7 @@
 Fixes the v1 regional calibration bug (where ~1.2% raw AIS glitches pushed a single
 coupled quantile threshold to 3.3-3.8 and collapsed course-spoof recall to 0%):
   1. Filters hard physics glitches (>= glitch_cap m/s) BEFORE fitting clean regional
-     EmpiricalCalibrator tables for Spoofing, Behavior (AE + multi-hour), and Dark Ship.
+     EmpiricalCalibrator tables for Spoofing, Behavior (AE + multi-hour + turn energy), and Dark Ship.
   2. Calibrates each channel independently with equal 1/3 share of the target FAR budget.
   3. Fits a regional MaritimeContext (local ports/anchorages and shipping corridors) and
      saves it to context_<region>.pkl inside MARITIME_MODEL_DIR.
@@ -59,6 +59,7 @@ from maritime_ad.scoring import (
     reconstruction_score,
     spoofing_clean_step_mask,
     spoofing_step_scores,
+    turn_energy_baseline,
 )
 
 config_path = config.MODEL_DIR / config.DETECTOR_CONFIG_FILE
@@ -141,9 +142,13 @@ if beh_model_path.exists():
     beh_model = joblib.load(beh_model_path)
     mh_raw = beh_model.score(multi_hour_behavior_features(feats, context=reg_context)[end_idx])
     cal_mh = EmpiricalCalibrator.fit(mh_raw[clean_wins])
-    beh_comb = combine_behavior_rarities(cal_ae.rarity(ae_all[clean_wins]), cal_mh.rarity(mh_raw[clean_wins]))
+    turn = turn_energy_baseline(windows)
+    cal_turn = EmpiricalCalibrator.fit(turn[clean_wins])
+    beh_comb = combine_behavior_rarities(
+        cal_ae.rarity(ae_all[clean_wins]), cal_mh.rarity(mh_raw[clean_wins]), cal_turn.rarity(turn[clean_wins])
+    )
 else:
-    cal_mh = None
+    cal_mh = cal_turn = None
     beh_comb = cal_ae.rarity(ae_all[clean_wins])
 cal_behavior = EmpiricalCalibrator.fit(beh_comb)
 
@@ -198,6 +203,7 @@ reg_entry = {
         "spoofing": cal_spoofing.to_dict(),
         "behavior_ae": cal_ae.to_dict(),
         "behavior_mh": cal_mh.to_dict() if cal_mh is not None else None,
+        "behavior_turn": cal_turn.to_dict() if cal_turn is not None else None,
         "behavior": cal_behavior.to_dict(),
         "dark_ship": cal_dark_ship_dict,
         "dark_ship_active": cal_dark_active_dict,

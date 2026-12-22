@@ -29,6 +29,7 @@ from maritime_ad.data import (
 from maritime_ad.events import LiveEventGrouper, group_alert_events
 from maritime_ad.scoring import (
     EmpiricalCalibrator,
+    combine_behavior_rarities,
     dark_ship_score,
     max_physics_score,
     multi_hour_behavior_features,
@@ -658,3 +659,10 @@ if (!markers.last._popup.includes("Score: 0.25<br>")) throw new Error("Cleared s
 """
     res = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=15)
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_behavior_blend_uses_turns_and_keeps_stops():
+    blended = combine_behavior_rarities(
+        [0.2, 0.2, 0.2, 3.0, 0.4], [0.2, 0.2, 3.0, 0.2, 2.0], [0.2, 3.0, 0.0, 0.2, 3.0]
+    )
+    np.testing.assert_allclose(blended, [0.4, 3.2, 3.75, 1.1, 4.6])

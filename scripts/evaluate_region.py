@@ -74,6 +74,7 @@ from maritime_ad.scoring import (
     reconstruction_score,
     spoofing_clean_step_mask,
     spoofing_step_scores,
+    turn_energy_baseline,
 )
 
 scaler = joblib.load(args.model_dir / config.SCALER_FILE)
@@ -157,6 +158,7 @@ cal_mh = (
     if "calibrators" in detector and detector["calibrators"].get("behavior_mh")
     else None
 )
+cal_turn = EmpiricalCalibrator.from_dict(detector["calibrators"]["behavior_turn"]) if cal_mh is not None else None
 cal_beh = EmpiricalCalibrator.from_dict(detector["calibrators"]["behavior"]) if "calibrators" in detector else None
 cal_dark = EmpiricalCalibrator.from_dict(detector["calibrators"]["dark_ship"]) if "calibrators" in detector else None
 
@@ -183,7 +185,11 @@ if df_val is not None and len(df_val) > 0:
         if behavior_model is not None:
             va_mh = behavior_model.score(multi_hour_behavior_features(va_feats, context=reg_context)[va_end])
             cal_mh = EmpiricalCalibrator.fit(va_mh[va_clean_w])
-            cal_beh = EmpiricalCalibrator.fit(combine_behavior_rarities(cal_ae.rarity(va_ae_all[va_clean_w]), cal_mh.rarity(va_mh[va_clean_w])))
+            va_turn = turn_energy_baseline(X_val)
+            cal_turn = EmpiricalCalibrator.fit(va_turn[va_clean_w])
+            cal_beh = EmpiricalCalibrator.fit(combine_behavior_rarities(
+                cal_ae.rarity(va_ae_all[va_clean_w]), cal_mh.rarity(va_mh[va_clean_w]), cal_turn.rarity(va_turn[va_clean_w])
+            ))
         else:
             cal_beh = EmpiricalCalibrator.fit(cal_ae.rarity(va_ae_all[va_clean_w]))
         va_gaps = extract_gap_events(df_val, context=reg_context)
@@ -219,7 +225,9 @@ if cal_spoof is not None and cal_beh is not None:
     te_ae_all = all_step_reconstruction_score(autoencoder, S_clean)
     if behavior_model is not None and cal_mh is not None:
         te_mh = behavior_model.score(multi_hour_behavior_features(te_feats, context=reg_context)[te_end])
-        te_beh_rar = cal_beh.rarity(combine_behavior_rarities(cal_ae.rarity(te_ae_all), cal_mh.rarity(te_mh)))
+        te_beh_rar = cal_beh.rarity(combine_behavior_rarities(
+            cal_ae.rarity(te_ae_all), cal_mh.rarity(te_mh), cal_turn.rarity(turn_energy_baseline(X_clean))
+        ))
     else:
         te_beh_rar = cal_beh.rarity(cal_ae.rarity(te_ae_all))
     normal_stats["v2_spoofing_flag_rate"] = float((te_spoof_rar >= ch_thr["spoofing"]).mean())
@@ -290,7 +298,9 @@ if cal_spoof is not None and cal_beh is not None:
         ae2 = all_step_reconstruction_score(autoencoder, scale_windows(X2[k2], scaler))
         if behavior_model is not None and cal_mh is not None:
             mh2 = behavior_model.score(multi_hour_behavior_features(s2_feats, context=reg_context)[e2[k2]])
-            b2 = cal_beh.rarity(combine_behavior_rarities(cal_ae.rarity(ae2), cal_mh.rarity(mh2)))
+            b2 = cal_beh.rarity(combine_behavior_rarities(
+                cal_ae.rarity(ae2), cal_mh.rarity(mh2), cal_turn.rarity(turn_energy_baseline(X2[k2]))
+            ))
         else:
             b2 = cal_beh.rarity(cal_ae.rarity(ae2))
         v2_suites["suite2_behavior"] = evaluate_binary_scores(y2[k2], b2, BEHAVIOR_PATTERNS, n_boot=0)

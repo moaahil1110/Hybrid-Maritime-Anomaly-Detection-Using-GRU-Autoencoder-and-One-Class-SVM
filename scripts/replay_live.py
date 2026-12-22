@@ -41,6 +41,7 @@ from maritime_ad.scoring import (
     dark_ship_score,
     multi_hour_behavior_features,
     spoofing_step_scores,
+    turn_energy_baseline,
 )
 
 
@@ -122,6 +123,7 @@ def main():
     cal_spoof = EmpiricalCalibrator.from_dict(cal_src["spoofing"])
     cal_ae = EmpiricalCalibrator.from_dict(cal_src["behavior_ae"])
     cal_mh = EmpiricalCalibrator.from_dict(cal_src["behavior_mh"]) if cal_src.get("behavior_mh") else None
+    cal_turn = EmpiricalCalibrator.from_dict(cal_src["behavior_turn"]) if cal_mh is not None else None
     cal_beh = EmpiricalCalibrator.from_dict(cal_src["behavior"])
     cal_dark = EmpiricalCalibrator.from_dict(cal_src["dark_ship"])
 
@@ -146,7 +148,9 @@ def main():
         ae_rar = cal_ae.rarity(ae_all)
         if behavior_model is not None and cal_mh is not None:
             mh_raw = behavior_model.score(multi_hour_behavior_features(feats, context=context_model)[end_idx])
-            beh_comb = combine_behavior_rarities(ae_rar, cal_mh.rarity(mh_raw))
+            beh_comb = combine_behavior_rarities(
+                ae_rar, cal_mh.rarity(mh_raw), cal_turn.rarity(turn_energy_baseline(X))
+            )
         else:
             mh_raw = np.zeros(len(X))
             beh_comb = ae_rar

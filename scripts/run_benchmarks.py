@@ -101,6 +101,7 @@ def _score_tracks_dataset(
         if "calibrators" in detector and detector["calibrators"].get("behavior_mh")
         else None
     )
+    cal_turn = EmpiricalCalibrator.from_dict(detector["calibrators"]["behavior_turn"]) if cal_mh is not None else None
     cal_beh = EmpiricalCalibrator.from_dict(detector["calibrators"]["behavior"]) if "calibrators" in detector else None
     cal_spoof = EmpiricalCalibrator.from_dict(detector["calibrators"]["spoofing"]) if "calibrators" in detector else None
 
@@ -113,7 +114,7 @@ def _score_tracks_dataset(
     if cal_ae is not None and cal_beh is not None and cal_spoof is not None:
         ae_rar = cal_ae.rarity(ae_all)
         if mh_raw is not None and cal_mh is not None:
-            beh_rar = cal_beh.rarity(combine_behavior_rarities(ae_rar, cal_mh.rarity(mh_raw)))
+            beh_rar = cal_beh.rarity(combine_behavior_rarities(ae_rar, cal_mh.rarity(mh_raw), cal_turn.rarity(turn_e)))
         else:
             beh_rar = cal_beh.rarity(ae_rar)
         spoof_rar = cal_spoof.rarity(spoof_v2)
@@ -250,6 +251,7 @@ def main():
         cal_spoof = EmpiricalCalibrator.from_dict(detector["calibrators"]["spoofing"])
         cal_ae = EmpiricalCalibrator.from_dict(detector["calibrators"]["behavior_ae"])
         cal_mh = EmpiricalCalibrator.from_dict(detector["calibrators"]["behavior_mh"]) if detector["calibrators"].get("behavior_mh") else None
+        cal_turn = EmpiricalCalibrator.from_dict(detector["calibrators"]["behavior_turn"]) if cal_mh else None
         cal_beh = EmpiricalCalibrator.from_dict(detector["calibrators"]["behavior"])
         cal_dark = EmpiricalCalibrator.from_dict(detector["calibrators"]["dark_ship"])
         ch_thr = detector.get("channel_rarity_thresholds") or {}
@@ -326,14 +328,18 @@ def main():
         S2 = scale_windows(X2, scaler)
         ae2 = all_step_reconstruction_score(autoencoder, S2)
         mh2 = behavior_model.score(multi_hour_behavior_features(f2, context=base_context)[e2]) if behavior_model else np.zeros(len(X2))
-        beh2 = cal_beh.rarity(combine_behavior_rarities(cal_ae.rarity(ae2), cal_mh.rarity(mh2)) if cal_mh else cal_ae.rarity(ae2))
+        turn2 = turn_energy_baseline(X2)
+        beh2 = cal_beh.rarity(
+            combine_behavior_rarities(cal_ae.rarity(ae2), cal_mh.rarity(mh2), cal_turn.rarity(turn2))
+            if cal_mh else cal_ae.rarity(ae2)
+        )
         beh2_rep = evaluate_binary_scores(y2, beh2, BEHAVIOR_PATTERNS, v2, t2, n_boot=100)
         beh2_rep["at_shipped_threshold"] = _at_threshold(y2, beh2, ch_thr.get("behavior"), BEHAVIOR_PATTERNS)
         report["baltic_suite2_behavior"] = {
             "behavior_v2": beh2_rep,
             "ae_all_step": evaluate_binary_scores(y2, ae2, BEHAVIOR_PATTERNS, v2, t2, n_boot=100),
             "multi_hour_directed": evaluate_binary_scores(y2, mh2, BEHAVIOR_PATTERNS, v2, t2, n_boot=100),
-            "turn_energy_baseline": evaluate_binary_scores(y2, turn_energy_baseline(X2), BEHAVIOR_PATTERNS, v2, t2, n_boot=100),
+            "turn_energy_baseline": evaluate_binary_scores(y2, turn2, BEHAVIOR_PATTERNS, v2, t2, n_boot=100),
             "physics_legacy": evaluate_binary_scores(y2, physics_score(X2), BEHAVIOR_PATTERNS, v2, t2, n_boot=100),
         }
 

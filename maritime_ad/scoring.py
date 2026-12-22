@@ -8,7 +8,7 @@ independent, probability-calibrated channels:
   2. Behavior (suspicious movement): all-step GRU autoencoder reconstruction error
      on kinematic target features (excluding log_dt/flags) combined with directed
      multi-hour behavioral kinematics (turn energy, tortuosity, speed drops,
-     offshore loitering) via pure-NumPy calibrated sub-scores.
+     offshore loitering) via pure-NumPy calibrated sub-scores, plus 10-step turn energy.
   3. Dark ships (AIS-off gaps): scores underway silences (> TRACK_GAP_S) by
      duration, dead-reckoning reappearance offset, and maneuver across the gap,
      suppressed near learned ports/anchorages or monitoring box edges.
@@ -523,12 +523,16 @@ class EmpiricalCalibrator:
         return cls(d["grid_probs"], d["grid_values"], d["n_ref"])
 
 
-def combine_behavior_rarities(ae_rarity, mh_rarity, weight_ae: float = 0.5, weight_mh: float = 0.5):
-    """Combine short-window GRU autoencoder rarity and multi-hour behavioral rarity smoothly."""
+def combine_behavior_rarities(ae_rarity, mh_rarity, turn_rarity):
+    """Blend GRU autoencoder, multi-hour and 10-step turn-energy rarities into one behavior score.
+
+    Weights were chosen on validation vessels only (3 injection seeds). The second term is a floor
+    that keeps sudden stops, which barely turn, from being diluted by the sum.
+    """
     a = np.asarray(ae_rarity, dtype=np.float64)
     m = np.asarray(mh_rarity, dtype=np.float64)
-    # Max captures single-timescale behavioral anomalies; weighted sum boosts anomalies seen at both scales
-    return np.maximum(a, m) + 0.25 * (weight_ae * a + weight_mh * m)
+    t = np.asarray(turn_rarity, dtype=np.float64)
+    return np.maximum(0.25 * a + 0.75 * m + t, 1.25 * m)
 
 
 def channel_rarity_thresholds(
