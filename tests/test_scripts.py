@@ -45,7 +45,7 @@ def test_training_scripts_produce_api_artifacts(tmp_path):
 
     detector = json.loads((models / "detector_config.json").read_text())
     assert detector["version"] == 2
-    assert set(detector["calibrators"]) >= {"spoofing", "behavior_ae", "behavior_mh", "behavior", "dark_ship", "dark_ship_active"}
+    assert set(detector["calibrators"]) >= {"spoofing", "behavior_ae", "behavior_mh", "behavior_turn", "behavior", "dark_ship", "dark_ship_active"}
     assert detector["hybrid_threshold"] > 0 and detector["reconstruction_threshold"] > 0
     metrics = json.loads((results / "detector_metrics.json").read_text())
     assert 0 < metrics["test_anomaly_share"] < 0.3

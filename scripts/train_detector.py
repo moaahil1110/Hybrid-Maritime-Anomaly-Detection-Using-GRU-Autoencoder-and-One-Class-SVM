@@ -5,7 +5,7 @@ Upgrades over v1:
     channels sharing an equal false-alarm budget (1/3 each by default):
       1. Spoofing: trapezoidal dead-reckoning residual + uncapped hard-physics + sustained drift
       2. Behavior: all-step GRU autoencoder MSE (on kinematic targets only) + directed
-         pure-NumPy multi-hour behavioral scorer (1h/3h/6h turn energy, tortuosity, speed drops)
+         pure-NumPy multi-hour behavioral scorer (1h/3h/6h turn energy, tortuosity, speed drops) + 10-step turn energy
       3. Dark Ship: underway AIS-off silence (>1 h) + dead-reckoning reappearance offset
   - Fits unsupervised MaritimeContext (learned port/anchorage hubs & shipping corridors) on
     clean training tracks so mid-sea stops and dark gaps are distinguished from normal docking.
@@ -186,9 +186,12 @@ cal_spoofing = EmpiricalCalibrator.fit(va_spoof_step[step_clean_mask])
 # Channel 2 calibrators (short-window AE + directed multi-hour -> combined behavior rarity)
 cal_ae = EmpiricalCalibrator.fit(va_ae_all[clean_va_mask])
 cal_mh = EmpiricalCalibrator.fit(va_mh_raw[clean_va_mask])
+va_turn = turn_energy_baseline(X_val_clean)
+cal_turn = EmpiricalCalibrator.fit(va_turn[clean_va_mask])
 va_beh_combined = combine_behavior_rarities(
     cal_ae.rarity(va_ae_all[clean_va_mask]),
     cal_mh.rarity(va_mh_raw[clean_va_mask]),
+    cal_turn.rarity(va_turn[clean_va_mask]),
 )
 cal_behavior = EmpiricalCalibrator.fit(va_beh_combined)
 
@@ -297,6 +300,7 @@ detector_config = {
         "spoofing": cal_spoofing.to_dict(),
         "behavior_ae": cal_ae.to_dict(),
         "behavior_mh": cal_mh.to_dict(),
+        "behavior_turn": cal_turn.to_dict(),
         "behavior": cal_behavior.to_dict(),
         "dark_ship": cal_dark_ship.to_dict(),
         "dark_ship_active": cal_dark_active.to_dict(),
@@ -364,9 +368,9 @@ def _eval_behavior_suite():
     S = scale_windows(X, scaler)
     ae_all = all_step_reconstruction_score(autoencoder, S)
     mh_all = behavior_model.score(multi_hour_behavior_features(feats, context=context_model)[end_idx])
-    beh_comb = combine_behavior_rarities(cal_ae.rarity(ae_all), cal_mh.rarity(mh_all))
-    beh_rar = cal_behavior.rarity(beh_comb)
     turn_base = turn_energy_baseline(X)
+    beh_comb = combine_behavior_rarities(cal_ae.rarity(ae_all), cal_mh.rarity(mh_all), cal_turn.rarity(turn_base))
+    beh_rar = cal_behavior.rarity(beh_comb)
     phys_leg = physics_score(X)
     return {
         "behavior_v2": evaluate_binary_scores(y, beh_rar, BEHAVIOR_PATTERNS, vids, ts, n_boot=50),

@@ -27,6 +27,7 @@ from maritime_ad.scoring import (
     physics_score,
     reconstruction_score,
     spoofing_step_scores,
+    turn_energy_baseline,
 )
 
 # --- Bootstrap ---
@@ -70,6 +71,7 @@ try:
         CAL_SPOOF = EmpiricalCalibrator.from_dict(cal_src['spoofing'])
         CAL_AE = EmpiricalCalibrator.from_dict(cal_src['behavior_ae'])
         CAL_MH = EmpiricalCalibrator.from_dict(cal_src['behavior_mh']) if cal_src.get('behavior_mh') else None
+        CAL_TURN = EmpiricalCalibrator.from_dict(cal_src['behavior_turn']) if CAL_MH is not None else None
         CAL_BEH = EmpiricalCalibrator.from_dict(cal_src['behavior'])
         CAL_DARK = EmpiricalCalibrator.from_dict(cal_src['dark_ship'])
         CAL_DARK_ACTIVE = (
@@ -84,7 +86,7 @@ try:
         )
         V2_ENABLED = True
     else:
-        CAL_SPOOF = CAL_AE = CAL_MH = CAL_BEH = CAL_DARK = CAL_DARK_ACTIVE = None
+        CAL_SPOOF = CAL_AE = CAL_MH = CAL_TURN = CAL_BEH = CAL_DARK = CAL_DARK_ACTIVE = None
         CH_THRESHOLDS = None
         V2_ENABLED = False
 
@@ -186,7 +188,8 @@ def _score_behavior_channel(feats: pd.DataFrame, window: np.ndarray) -> dict:
         ae_rar = float(CAL_AE.rarity(ae_all))
         if mh_raw is not None and CAL_MH is not None:
             mh_rar = float(CAL_MH.rarity(mh_raw))
-            comb = float(combine_behavior_rarities(ae_rar, mh_rar))
+            turn_rar = float(CAL_TURN.rarity(turn_energy_baseline(window)[0]))
+            comb = float(combine_behavior_rarities(ae_rar, mh_rar, turn_rar))
         else:
             mh_rar = None
             comb = ae_rar
