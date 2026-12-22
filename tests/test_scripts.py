@@ -38,16 +38,19 @@ def test_training_scripts_produce_api_artifacts(tmp_path):
     run("train_autoencoder.py", env, "--epochs", "1", "--sample-vessels", "0.8")
     run("train_detector.py", env, "--svm-train-samples", "500", "--eval-samples", "1000")
 
-    for name in ("gru_encoder.keras", "final_data_scaler.pkl",
+    for name in ("gru_encoder.keras", "final_data_scaler.pkl", "behavior_model.pkl", "context_model.pkl",
                  "final_autoencoder_model.keras", "training_config.json", "detector_config.json"):
         assert (models / name).exists(), name
     assert json.loads((models / "training_config.json").read_text())["sample_vessels"] == 0.8
 
     detector = json.loads((models / "detector_config.json").read_text())
+    assert detector["version"] == 2
+    assert set(detector["calibrators"]) >= {"spoofing", "behavior_ae", "behavior_mh", "behavior", "dark_ship", "dark_ship_active"}
     assert detector["hybrid_threshold"] > 0 and detector["reconstruction_threshold"] > 0
     metrics = json.loads((results / "detector_metrics.json").read_text())
     assert 0 < metrics["test_anomaly_share"] < 0.3
     assert set(metrics["test"]) == {"reconstruction", "one_class_svm", "physics_rule", "hybrid"}
+    assert set(metrics["v2_suites"]) == {"suite1_spoofing", "suite2_behavior_physics_valid", "suite3_dark_ship"}
     assert (results / "detector_evaluation.png").exists()
     assert (results / "autoencoder_loss.png").exists()
 
@@ -63,7 +66,9 @@ body = {'mmsi': 123, 'points': points.drop(columns='mmsi').to_dict(orient='recor
 client = app.test_client()
 ok = client.post('/predict', json=body)
 assert ok.status_code == 200, ok.get_json()
-print(json.dumps(ok.get_json()))
+ok_json = ok.get_json()
+assert set(ok_json['channels']) == {'spoofing', 'behavior', 'dark_ship'}
+print(json.dumps(ok_json))
 assert client.post('/predict', json={'points': body['points'][:5]}).status_code == 400
 assert client.post('/predict', json={'points': [{'latitude': 1}] * 11}).status_code == 400
 assert client.post('/predict', data='not json', content_type='application/json').status_code == 400
@@ -73,6 +78,47 @@ too_fast = dict(body, points=body['points'][:-1] + [dict(body['points'][-1], spe
 response = client.post('/predict', json=too_fast)
 assert response.status_code == 200, response.get_json()
 print(json.dumps(response.get_json()))
+# Instant 2-point /predict/step check (no 100-minute cold start!)
+step_spoof = {'mmsi': 123, 'points': [body['points'][0], dict(body['points'][1], speed=80.0)]}
+step_res = client.post('/predict/step', json=step_spoof)
+assert step_res.status_code == 200 and step_res.get_json()['channels']['spoofing']['flagged'], step_res.get_json()
+# Active dark-ship /predict/gap check + malformed payload validation (400, not 500 or 200)
+gap_res = client.post('/predict/gap', json={'mmsi': 123, 'gap_s': 14400, 'speed_knots': 12.0, 'latitude': 59.0, 'longitude': 21.0})
+assert gap_res.status_code == 200 and gap_res.get_json()['channels']['dark_ship']['raw'] > 1.0, gap_res.get_json()
+assert client.post('/predict/gap', json=[]).status_code == 400
+assert client.post('/predict/gap', json={}).status_code == 400
+assert client.post('/predict/gap', json={'gap_s': 'bad', 'speed_knots': 10, 'latitude': 10, 'longitude': 75}).status_code == 400
+# Old gap earlier in buffer must NOT re-alert on later normal points (12 pts: 1 old pt + 11 normal pts)
+old_pt = dict(body['points'][0], timestamp='2017-12-31T18:00:00+00:00')
+pts_with_old_gap = [old_pt] + [dict(p) for p in body['points']]
+old_gap_res = client.post('/predict', json={'mmsi': 123, 'points': pts_with_old_gap})
+assert old_gap_res.status_code == 200 and not old_gap_res.get_json()['channels']['dark_ship']['flagged'], old_gap_res.get_json()
+# Stale pre-gap spoofing must NOT re-fire when a clean point arrives 3 hours later
+reappear_pt = dict(body['points'][1], timestamp='2018-01-01T03:10:00+00:00', speed=10.0)
+stale_step = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][0], dict(body['points'][1], speed=80.0), reappear_pt]})
+assert stale_step.status_code == 200 and not stale_step.get_json()['channels']['spoofing']['flagged'], stale_step.get_json()
+# Cross-gap teleport (> 30 m/s implied speed across >1 h gap, including 31 m/s just above 30) MUST flag spoofing
+teleport_pt = dict(reappear_pt, latitude=reappear_pt['latitude'] + 3.02)  # ~335 km in 3 h = ~31 m/s
+tp_res = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][0], body['points'][1], teleport_pt]})
+assert tp_res.status_code == 200 and tp_res.get_json()['channels']['spoofing']['flagged'], tp_res.get_json()
+# outage_s excludes feed outage duration from dark-ship scoring (and scales DR offset proportionally for >1 h remaining silence)
+outage_pt = dict(body['points'][1], timestamp='2018-01-01T09:10:00+00:00', latitude=body['points'][1]['latitude'] + 1.8)
+out_res = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][1], outage_pt], 'outage_s': 32400})
+assert out_res.status_code == 200 and out_res.get_json()['channels']['dark_ship']['raw'] == 0.0, out_res.get_json()
+# 10.1 h curved gap with 9 h outage (1.1 h real silence) must score strictly LOWER than outage_s=0 (never inflated!)
+bend_pt = dict(body['points'][1], timestamp='2018-01-01T10:16:00+00:00', latitude=body['points'][1]['latitude'] + 1.5, longitude=body['points'][1]['longitude'] + 0.6, course=(body['points'][1]['course'] + 15.0) % 360.0)
+no_out = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][1], bend_pt], 'outage_s': 0}).get_json()
+with_out = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][1], bend_pt], 'outage_s': 32400}).get_json()
+assert with_out['channels']['dark_ship']['raw'] < no_out['channels']['dark_ship']['raw'], (with_out, no_out)
+assert client.post('/predict/step', json={'mmsi': 123, 'points': body['points'][:2], 'outage_s': -10}).status_code == 400
+assert client.post('/predict/step', json={'mmsi': 123, 'points': body['points'][:2], 'outage_s': 'bad'}).status_code == 400
+assert client.post('/predict/step', json={'mmsi': 123, 'points': body['points'][:2], 'outage_s': True}).status_code == 400
+# 11 pre-gap points + 1 isolated post-gap point must return 422 on /predict (never re-score stale pre-gap window)
+stale_full = client.post('/predict', json={'mmsi': 123, 'points': list(body['points']) + [dict(body['points'][-1], timestamp='2018-01-01T06:00:00+00:00')]})
+assert stale_full.status_code == 422, stale_full.get_json()
+# Non-numeric bbox must return 400 (not 500)
+assert client.post('/predict/step', json={'mmsi': 123, 'points': body['points'][:2], 'bbox': ['a', 1, 2, 3]}).status_code == 400
+assert client.post('/predict', json={'mmsi': 123, 'points': body['points'], 'bbox': [1, 2, 'bad', 4]}).status_code == 400
 """
     result = subprocess.run([sys.executable, "-c", api_check], env={**env, "PYTHONPATH": str(ROOT / "tests")},
                             cwd=ROOT, capture_output=True, text=True, timeout=300)
@@ -87,6 +133,7 @@ print(json.dumps(response.get_json()))
     run("calibrate_region.py", env, "testsea", str(local), "--flag-rate", "0.05")
     region = json.loads((models / "detector_config.json").read_text())["regions"]["testsea"]
     assert region["windows"] == 10 * (60 - 1 - 9) and region["flag_rate"] == 0.05
+    assert region["dark_ship_fallback"] == "base"
 
     health_check = "import sys; sys.path.insert(0, 'app'); from api import app; print(app.test_client().get('/health').get_json()['hybrid_threshold'])"
     result = subprocess.run([sys.executable, "-c", health_check], env={**env, "MARITIME_REGION": "testsea"},
@@ -147,7 +194,8 @@ base_ae = tf.keras.models.load_model({str(models / 'final_autoencoder_model.kera
 ae = tf.keras.models.load_model({str(ft_models / 'final_autoencoder_model.keras')!r})
 assert any(not np.allclose(a, b) for a, b in zip(base_ae.get_weights(), ae.get_weights())), "weights did not change"
 enc = tf.keras.models.load_model({str(ft_models / 'gru_encoder.keras')!r})
-x = np.zeros((4, 10, 11), dtype=np.float32)
+from maritime_ad import config
+x = np.zeros((4, config.SEQ_LEN, len(config.FEATURES)), dtype=np.float32)
 enc_from_ae = tf.keras.Model(ae.input, ae.get_layer('encoder').output)
 np.testing.assert_allclose(enc.predict(x, verbose=0), enc_from_ae.predict(x, verbose=0), atol=1e-5)
 """

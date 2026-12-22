@@ -123,11 +123,11 @@
 
     <script>
         /* ---------- CONFIG ---------- */
-        localStorage.debug = '*';          // socket.io debug
         const BACKEND_URL  = 'http://127.0.0.1:5003';
 
         /* ---------- MAP INITIALISATION ---------- */
-        const map = L.map('map').setView([63.5, 10], 5);
+        // Default view matches default MARITIME_BBOX (5,72,15,82 — South India & Sri Lanka)
+        const map = L.map('map').setView([10.0, 77.0], 5);
         L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
             maxZoom: 12,
             attribution: '© OpenStreetMap'
@@ -136,6 +136,7 @@
         /* ---------- STATE ---------- */
         const markers = {};          // mmsi -> Leaflet marker
         const trails  = {};          // mmsi -> polyline latlng[]
+        const alertState = {};       // mmsi -> {is_anomaly, popupHTML} preserved across position updates
         let vesselCount   = 0;
         let anomalyCount  = 0;
         let updateCount   = 0;
@@ -147,6 +148,15 @@
         const $anomalies = document.getElementById('stat-anomalies');
         const $updates   = document.getElementById('stat-updates');
         const $log       = document.getElementById('log');
+
+        function escapeHtml(val) {
+            return String(val ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
 
         function setConnection(connected) {
             if (connected) {
@@ -163,9 +173,12 @@
         function addLogEntry(text, type='normal') {
             const div = document.createElement('div');
             div.className = `log-entry log-${type}`;
-            div.innerHTML = `<small>${new Date().toLocaleTimeString()}</small><br>${text}`;
+            const timeEl = document.createElement('small');
+            timeEl.textContent = new Date().toLocaleTimeString();
+            div.appendChild(timeEl);
+            div.appendChild(document.createElement('br'));
+            div.appendChild(document.createTextNode(String(text ?? '')));
             $log.prepend(div);
-            // Keep last 150 lines
             while ($log.children.length > 150) $log.removeChild($log.lastChild);
         }
 
@@ -196,7 +209,9 @@
             } else {
                 markers[mmsi].setLatLng([lat, lon]);
                 markers[mmsi].setStyle({color: colour, fillColor: colour});
-                markers[mmsi].getPopup().setContent(popupHTML);
+                if (popupHTML !== null) {
+                    markers[mmsi].getPopup().setContent(popupHTML);
+                }
             }
 
             // Trail
@@ -209,7 +224,7 @@
                     color: colour, weight: 1.5, opacity: 0.4
                 }).addTo(map);
             } else {
-                markers[mmsi].polyline.setLatLngs(trails[mmsi]).setStyle({color});
+                markers[mmsi].polyline.setLatLngs(trails[mmsi]).setStyle({color: colour});
             }
         }
 
@@ -230,33 +245,97 @@
             addLogEntry(`Disconnected: ${reason}`);
         });
 
-        // Immediate positions – vessel appears quickly
+        // Immediate positions – preserve active alert colour/popup so red markers are never wiped out
         socket.on('vessel_position', data => {
             const {mmsi, point} = data;
-            const [lat, lon] = [point.latitude, point.longitude];
-            const popup = `<strong>MMSI: ${mmsi}</strong><br>
-                           Lat: ${lat.toFixed(4)}<br>Lon: ${lon.toFixed(4)}<br>
-                           Speed: ${point.speed} kn`;
-            updateMarker(mmsi, lat, lon, false, popup);
+            const [lat, lon] = [Number(point.latitude), Number(point.longitude)];
+            const existing = alertState[mmsi];
+            if (existing && existing.is_anomaly) {
+                updateMarker(mmsi, lat, lon, true, null);
+            } else {
+                const popup = `<strong>MMSI: ${escapeHtml(mmsi)}</strong><br>
+                               Lat: ${lat.toFixed(4)}<br>Lon: ${lon.toFixed(4)}<br>
+                               Speed: ${escapeHtml(point.speed)} kn`;
+                updateMarker(mmsi, lat, lon, false, popup);
+            }
             $vessels.textContent = vesselCount;
         });
 
-        // Hybrid prediction update
+        // 3-channel prediction update (Spoofing, Behavior, Dark Ship):
+        // Merge per-channel alert state so a normal /predict/step check (spoofing + dark_ship)
+        // never wipes an active behavior alert off the map.
         socket.on('update', data => {
-            const {mmsi, point, is_anomaly, reason, hybrid_score} = data;
-            const [lat, lon] = [point.latitude, point.longitude];
-            const popup = `<strong>MMSI: ${mmsi}</strong><br>
-                           Speed: ${point.speed} kn<br>
-                           Course: ${point.course}°<br>
-                           Heading: ${point.heading}°<br>
-                           Score: ${hybrid_score}<br>
-                           Status: ${is_anomaly ? '<span style="color:#e74c3c;">ANOMALY</span>' : 'Normal'}<br>
-                           ${is_anomaly ? 'Reason: '+reason : ''}`;
-            updateMarker(mmsi, lat, lon, is_anomaly, popup);
+            const {mmsi, point, is_anomaly, reason, hybrid_score, triggered_channels, channels, checked_channels} = data;
+            const [lat, lon] = [Number(point.latitude), Number(point.longitude)];
+            const prev = alertState[mmsi] || {channels: {}, reasons: {}, hybrid_score: 0};
+            const mergedChannels = {...prev.channels};
+            const mergedReasons = {...prev.reasons};
+
+            const updatedKeys = Array.isArray(checked_channels) && checked_channels.length
+                ? checked_channels
+                : (channels ? Object.keys(channels) : []);
+            const reasonParts = String(reason || '').split(' | ').map(s => s.trim()).filter(Boolean);
+            const reasonForChannel = (k) => {
+                const prefix = k === 'dark_ship' ? 'dark ship:' : `${k}:`;
+                return reasonParts.find(p => p.toLowerCase().startsWith(prefix)) || reason;
+            };
+            if (channels) {
+                for (const k of updatedKeys) {
+                    if (Object.prototype.hasOwnProperty.call(channels, k)) {
+                        mergedChannels[k] = channels[k];
+                        if (channels[k] && channels[k].flagged) {
+                            mergedReasons[k] = reasonForChannel(k);
+                        } else {
+                            delete mergedReasons[k];
+                        }
+                    }
+                }
+            }
+
+            const activeChannels = Object.entries(mergedChannels)
+                .filter(([, v]) => v && v.flagged)
+                .map(([k]) => k);
+            const effectiveAnomaly = activeChannels.length > 0 || (updatedKeys.length === 0 && Boolean(is_anomaly));
+            const uniqueReasons = [...new Set(Object.values(mergedReasons).filter(Boolean))];
+            const effectiveReason = effectiveAnomaly
+                ? (uniqueReasons.join(' | ') || reason)
+                : 'Normal';
+            const chLine = Object.entries(mergedChannels)
+                .map(([k, v]) => `${escapeHtml(k)}: ${v && v.flagged ? '<strong style="color:#e74c3c;">ALERT</strong>' : 'ok'} (${escapeHtml(v && v.rarity)})`)
+                .join('<br>');
+            const badge = (Array.isArray(triggered_channels) && triggered_channels.length)
+                ? `[${triggered_channels.map(c => String(c).toUpperCase()).join(', ')}] `
+                : '';
+            const activeRatios = activeChannels
+                .map(k => {
+                    const ch = mergedChannels[k];
+                    if (ch && Number.isFinite(Number(ch.rarity)) && Number(ch.threshold) > 0) {
+                        return Number(ch.rarity) / Number(ch.threshold);
+                    }
+                    return null;
+                })
+                .filter(v => v !== null);
+            const displayScore = activeRatios.length > 0
+                ? Number(Math.max(...activeRatios).toFixed(3))
+                : (effectiveAnomaly ? (Number(hybrid_score) || Number(prev.hybrid_score) || 0) : (Number(hybrid_score) || 0));
+            const popup = `<strong>MMSI: ${escapeHtml(mmsi)}</strong><br>
+                           Speed: ${escapeHtml(point.speed)} kn | Course: ${escapeHtml(point.course)}°<br>
+                           Score: ${escapeHtml(displayScore)}<br>
+                           Status: ${effectiveAnomaly ? '<span style="color:#e74c3c;">ANOMALY</span>' : 'Normal'}<br>
+                           ${chLine ? chLine + '<br>' : ''}
+                           ${effectiveAnomaly ? 'Reason: ' + escapeHtml(effectiveReason) : ''}`;
+            alertState[mmsi] = {
+                is_anomaly: effectiveAnomaly,
+                channels: mergedChannels,
+                reasons: mergedReasons,
+                hybrid_score: displayScore,
+                popupHTML: popup,
+            };
+            updateMarker(mmsi, lat, lon, effectiveAnomaly, popup);
 
             // Counters + log
-            updateCounters({is_anomaly});
-            addLogEntry(`MMSI ${mmsi} – ${reason}`, is_anomaly ? 'anomaly' : 'normal');
+            updateCounters({is_anomaly: Boolean(is_anomaly)});
+            addLogEntry(`${badge}MMSI ${mmsi} – ${reason}`, is_anomaly ? 'anomaly' : 'normal');
         });
 
         // Optional: prediction error events

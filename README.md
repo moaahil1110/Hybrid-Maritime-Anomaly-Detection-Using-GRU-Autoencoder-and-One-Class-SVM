@@ -23,11 +23,14 @@ This project uses **Baltic Sea AIS trajectory data (2017–2019)** sourced from 
 
 Detecting anomalous vessel behavior is challenging — real-world anomaly labels are scarce and AIS data is often noisy or incomplete.
 
-This project tackles the problem with a simple hybrid pipeline:
+This project tackles the problem with a **three-channel maritime anomaly detection pipeline** (equal 1/3 false-alarm budget per channel):
 
-- 🧠 **GRU Autoencoder** — learns to rebuild normal vessel movement; a large rebuild error marks a window as unusual
-- 📐 **Physics rule** — flags reports whose speed or course disagree with the movement between positions
-- 🎯 **One-Class SVM** — the paper's original detector on the latent space, now kept as a benchmark
+- 📡 **Channel 1 — Spoofing (reporting faults):** Trapezoidal vector dead-reckoning residual + uncapped hard-physics checks (teleports, extreme speeds, moored-while-moving contradictions) + sustained-drift windowing. Runs immediately on every 2 consecutive points (zero 100-minute cold start).
+- 🧠 **Channel 2 — Behavior (suspicious movement):** All-step Bidirectional GRU Autoencoder on kinematic targets (excluding `log_dt` and metadata flags) paired with directed multi-hour behavioral kinematics (1 h / 3 h / 6 h turn energy, loitering tortuosity, offshore sudden stops) and unsupervised learned port/anchorage context.
+- 🌑 **Channel 3 — Dark Ships (AIS-off gaps):** Detects tactical 1–24 h underway silences inside AIS coverage by duration, dead-reckoning reappearance offset, and maneuver across the gap — both offline and via a live silence watchdog.
+- 🎯 **One-Class SVM** — the paper's original detector on the latent space, kept as a benchmark in `train_detector.py`.
+
+Each channel is mapped onto a common empirical rarity scale (`-log10(p)`) fitted on glitch-filtered validation data, so a heavy-tailed channel can never blind another channel. Consecutive detections on the same vessel are grouped into discrete events to cut alert spam.
 
 This makes the approach practical for anomaly detection in **low-label environments**.
 
@@ -61,18 +64,20 @@ pip install -r requirements.txt
 
 ```
 scripts/
-  train_autoencoder.py         # trains the Bidirectional GRU autoencoder and the scaler
+  train_autoencoder.py         # trains the GRU autoencoder (or causal forecaster) & pure-NumPy FeatureScaler
   finetune_autoencoder.py      # fine-tunes the autoencoder on local traffic (optional Baltic replay)
-  train_detector.py            # sets the detection thresholds and evaluates every score
-  fetch_openwaters.py          # downloads a week of local vessel tracks from Open Waters
-  calibrate_region.py          # sets a regional alert threshold from those tracks
-  evaluate_region.py           # evaluates a model on held-out regional vessels and synthetic anomalies
-maritime_ad/                   # shared code: paths, data loading, windowing, anomaly injection
+  train_detector.py            # fits context + multi-hour behavior model + 3-channel rarity calibrators
+  run_benchmarks.py            # runs the frozen benchmark suite (DTU Danish raw/interp, Svalbard, 3 synthetic suites)
+  replay_live.py               # shadow-replays recorded CSV or raw Open Waters JSONL and audits top events
+  fetch_openwaters.py          # downloads local tracks from Open Waters (with vessel_type & nav_status)
+  calibrate_region.py          # calibrates glitch-filtered regional 3-channel tables + local port/corridor context
+  evaluate_region.py           # evaluates a model on held-out regional vessels across all 3 suites
+maritime_ad/                   # shared code: config, data/features, 3-channel scoring, context, events, benchmarks
 app/
-  api.py                       # Flask API: hybrid of reconstruction error and the physics rule (port 5002)
-  live_client.py               # streams live AIS from Open Waters to the API and the map (port 5003)
-  demo.html                    # live map; open it in a browser
-tests/                         # unit tests, plus an end-to-end run of both scripts
+  api.py                       # Flask API: /predict (3-channel), /predict/step (2-pt spoofing), /predict/gap (port 5002)
+  live_client.py               # non-blocking live Open Waters AIS client with watchdog, event grouping & JSONL logging (port 5003)
+  demo.html                    # live map showing per-channel alerts; open it in a browser
+tests/                         # unit tests + end-to-end integration tests
 docs/
   Maritime-Anomaly-Detection-For-Port-Security.pptx   # project presentation slides
 data/  models/  results/       # created locally, not committed
@@ -86,18 +91,22 @@ data/  models/  results/       # created locally, not committed
 2. Train the autoencoder, then the detector:
 
 ```bash
-python scripts/train_autoencoder.py      # add --sample-vessels 0.2 --epochs 5 for a quick trial run
+python scripts/train_autoencoder.py --thin-step-s 600 --gru-units 16 --batch-size 4096 --lr 2e-3 --epochs 45
 python scripts/train_detector.py
+python scripts/run_benchmarks.py --eval-samples 100000
 ```
+*(Add `--sample-vessels 0.2 --epochs 5` for a quick trial run. Defaults in `train_autoencoder.py` are `--gru-units 32 --batch-size 1024 --epochs 150 --thin-step-s 0`, and `run_benchmarks.py` defaults to `--eval-samples 120000`; pass the exact flags above to reproduce the reported v2 benchmark numbers.)*
 
 The scripts write the trained files to `models/latest-model/`, which is where `app/api.py` reads them:
 
 | File | Written by | Contents |
 |---|---|---|
-| `final_data_scaler.pkl` | `train_autoencoder.py` | StandardScaler for the 11 motion features |
-| `final_autoencoder_model.keras` | `train_autoencoder.py` | Full autoencoder |
-| `gru_encoder.keras` | `train_autoencoder.py` | Encoder half: 10 × 11 window → 32-d latent vector |
-| `detector_config.json` | `train_detector.py` | Thresholds for reconstruction error, the physics rule and the hybrid score |
+| `final_data_scaler.pkl` | `train_autoencoder.py` | Pure-NumPy `FeatureScaler` (scales continuous kinematics only; keeps angles in `[-1, 1]` and flags in `[0, 1]`) |
+| `final_autoencoder_model.keras` | `train_autoencoder.py` | Full GRU autoencoder (`10 × 12` input → `10 × 9` kinematic target output) |
+| `gru_encoder.keras` | `train_autoencoder.py` | Encoder half (`10 × 12` window → latent vector) |
+| `behavior_model.pkl` | `train_detector.py` | Directed pure-NumPy multi-hour behavioral scorer (`maneuver`, `loiter`, `stop`, `corridor`) |
+| `context_model.pkl` | `train_detector.py` | Unsupervised `MaritimeContext` (learned port/anchorage hubs & shipping corridor density) |
+| `detector_config.json` | `train_detector.py` | Per-channel empirical rarity calibrators (`-log10(p)`), equal 1/3 FAR thresholds, and legacy thresholds |
 
 `train_detector.py` also writes `results/detector_metrics.json` and its plots. Run either script with `--help` to see its options. Other hyperparameters are set near the top of each script, and window length, features and paths live in `maritime_ad/config.py`. To use other locations, set `MARITIME_DATA_CSV`, `MARITIME_MODEL_DIR` or `MARITIME_RESULTS_DIR`.
 
@@ -118,7 +127,7 @@ from google.colab import drive; drive.mount("/content/drive")
 !unzip -o -j -q data/datasets.zip datasets/training_set.csv -d data
 %env MARITIME_MODEL_DIR=/content/drive/MyDrive/maritime/models/latest-model
 %env MARITIME_RESULTS_DIR=/content/drive/MyDrive/maritime/results
-!python scripts/train_autoencoder.py
+!python scripts/train_autoencoder.py --thin-step-s 600 --gru-units 16 --batch-size 4096 --lr 2e-3 --epochs 45
 !python scripts/train_detector.py
 ```
 
@@ -135,27 +144,25 @@ export OPENWATERS_TOKEN="your-token"                # optional: raises the anony
 python app/live_client.py                           # terminal 2: live stream on port 5003
 ```
 
-Anonymous access allows one box of up to 100 square degrees. The client keeps one point per vessel every 10 minutes or more, to match the spacing of the training data, and sends the last 11 points to the API. Coverage comes from shore receivers, so it reaches about 40 nautical miles from the coast.
+Anonymous access allows one box of up to 100 square degrees. The client runs fast 60-second-spaced spoofing & reappearance checks (`/predict/step`, plus immediate hard-physics checks for >30 m/s or moored-while-moving contradictions) with no 100-minute cold start, maintains up to 48 10-minute points (~8 h) for full 3-channel `/predict` scoring, runs a feed-health-aware background underway dark-ship watchdog (`/predict/gap`, re-checking every 15 min up to 24 h), captures `ShipStaticData` (`vessel_type`) and `NavigationalStatus`, groups repeat alerts into events, and optionally records raw AIS + alerts via `MARITIME_LIVE_LOG` and `MARITIME_ALERT_LOG` for offline replay (`scripts/replay_live.py`). Coverage comes from shore receivers, so it reaches about 40 nautical miles from the coast.
 
 Then open `app/demo.html` in a browser.
 
-### Regional thresholds
+### Regional calibration & context
 
-The alert threshold is set on Baltic traffic, and it flags more elsewhere. Set one from a week of local traffic instead:
+The base thresholds are calibrated on Baltic traffic. To adapt to another sea area, fetch local traffic and run `calibrate_region.py`:
 
 ```bash
 python scripts/fetch_openwaters.py data/south_india.csv --bbox 5,72,15,82   # about 30 minutes without a token
-python scripts/calibrate_region.py south-india data/south_india.csv
+python scripts/calibrate_region.py south-india data/south_india.csv --flag-rate 0.006
 MARITIME_REGION=south-india python app/api.py
 ```
 
-`calibrate_region.py` scores every local window and sets the threshold so the same share of windows is flagged as on the Baltic validation set (0.6%), assuming nearly all local traffic is normal. Pass `--flag-rate` to choose another share. The model and the two score thresholds stay as trained. `/health` shows the region and threshold in use.
+`calibrate_region.py` filters hard physics glitches (`>= 6 m/s`, excluding 5-step rolling-mean bleed-over) before fitting independent empirical rarity tables (`-log10(p)`) for Spoofing, Behavior, and Dark Ship — splitting `--flag-rate` equally (1/3 each) — and saves a regional `MaritimeContext` (`context_<region>.pkl`) of learned local port/anchorage hubs and traffic corridors. When a region has fewer than 500 dark-ship gap events, `calibrate_region.py` automatically falls back to the well-sampled base (Baltic) dark-ship calibrators so slower underway ships (`8–10 kn`) remain alertable. `/health` shows the active mode, region, and per-channel rarity thresholds.
 
-With the Baltic model, for south India and Sri Lanka (box `5,72,15,82`, a week to 15 December 2026, 343 ships, 10,503 windows), the Baltic threshold flags 1.9% of windows and the regional threshold is 1.85. Calibrated on half the ships and checked on the other half (20 random splits), it flags 0.65% of the held-out windows, against 1.75% at the Baltic threshold. There are no labelled anomalies for this area, so its effect on recall is unmeasured; the DTU results below show the usual trade-off.
+### Pooled multi-region training & fine-tuning
 
-### Fine-tuning on local traffic
-
-Raising the threshold alone can hurt recall severely in regions with slower coastal traffic. Instead, you can fine-tune all 7,947 autoencoder weights on a larger local sample (keeping the base `StandardScaler` fixed and dropping local training windows that contain a physics-breaking GPS glitch at any step):
+You can train from scratch with live-style spacing (`--thin-step-s 600`) and pool extra regional CSVs directly (`--extra-csv data/indian_ocean.csv`), or fine-tune an existing model on local traffic (keeping the base `FeatureScaler` fixed and dropping local training windows that contain a physics-breaking glitch at any step):
 
 ```bash
 cp -r models/latest-model models/baltic-base
@@ -165,97 +172,82 @@ python scripts/finetune_autoencoder.py data/indian_ocean.csv --base-model-dir mo
 python scripts/train_detector.py
 python scripts/calibrate_region.py indian-ocean data/indian_ocean.csv --split val
 python scripts/evaluate_region.py data/indian_ocean.csv
+python scripts/replay_live.py data/indian_ocean.csv --region indian-ocean
 ```
 
-Use `--bbox=-2,97,8,107` (with `=`) for boxes starting with a negative coordinate so Python's argument parser does not treat it as a flag. Pass `--replay-ratio 1.0` or `2.0` to mix Baltic training windows back into each epoch if preserving Baltic/European ranking matters more than Indian Ocean adaptation. Use `--split val` with `calibrate_region.py` to calibrate on the held-out validation vessels (excluded from gradient updates, though used for early stopping).
+Use `--bbox=-2,97,8,107` (with `=`) for boxes starting with a negative coordinate so Python's argument parser does not treat it as a flag. Pass `--replay-ratio 1.0` or `2.0` to mix Baltic training windows back into each epoch if preserving Baltic/European ranking matters more than local adaptation. Use `--split val` with `calibrate_region.py` to calibrate on the held-out validation vessels.
 
 ---
 
 ## 🛠️ Method
 
 ### 1. Data Preparation
-Each vessel's AIS track is sorted by time and split wherever the vessel goes silent for more than an hour. Each point is then compared with the one before it, giving 11 motion features: time since the last point, reported speed, change in speed, speed implied by the two positions, turn, heading minus course, and the direction actually moved minus the reported course (angles as sine and cosine). None of these depend on where the ship is or which way it points, so a model trained in the Baltic can be applied to other seas. Windows are 10 consecutive points, standardized with statistics from the training vessels only. Vessels are split into train, validation and test sets, so no vessel appears in more than one set. Speeds in the training data are in m/s; live AIS reports knots, and the API converts them.
+Each vessel's AIS track is sorted by time and optionally thinned to live-style 10-minute spacing (`--thin-step-s 600`). Silences longer than 1 hour (`TRACK_GAP_S`) start a new kinematic segment and are routed to the Dark-Ship channel rather than discarded. Each step computes 12 location-invariant features: `log_dt` (conditioning only), `speed`, rate-normalized `d_speed`, `moved_speed`, speed-gated `turn_sin/cos`, `drift_sin/cos`, midpoint-course `track_sin/cos`, plus `has_heading` and `is_moving` flags (conditioning only). Stationary/moored vessels (`speed < 0.5 m/s`) have noisy GPS angles gated to neutral, and `FeatureScaler` standardizes only continuous kinematics while leaving angles in `[-1, 1]` and flags in `[0, 1]`.
 
-### 2. Feature Learning
-A **Bidirectional GRU Autoencoder** (32-d latent vector) learns to rebuild windows of normal ship movement.
+### 2. Feature Learning & Multi-Hour Behavior
+A **Bidirectional GRU Autoencoder** learns to rebuild the 9 kinematic target features (excluding `log_dt`, `has_heading`, and `is_moving`) on glitch-filtered training windows. A directed multi-hour scorer tracks 1 h / 3 h / 6 h turn energy, loitering tortuosity, and offshore speed drops relative to unsupervised port/anchorage hubs (`MaritimeContext`).
 
-### 3. Anomaly Detection
-The served score is a hybrid: the larger of the autoencoder's reconstruction error on a window's last point and a physics rule (m/s by which the reported speed and course disagree with the movement between positions), each divided by its own threshold. All thresholds are the ones with the best F1 on the validation vessels. A **One-Class SVM** on the latent vectors, the paper's original detector, is scored as a benchmark.
+### 3. Three-Channel Detection & Calibration
+Instead of combining incompatible units with one `max(rec/rec_t, phys/phys_t)` threshold, the v2 API serves three independent channels with an equal 1/3 share of the false-alarm budget (default `0.6%` total → `0.2%` per channel, rarity threshold `2.70`):
+- **Spoofing (`/predict/step` on 2+ points & `/predict`):** Trapezoidal dead-reckoning residual + uncapped hard-physics checks (`> 30 m/s` speed/teleport, moored-while-moving contradiction) + 5-step sustained drift mean.
+- **Behavior (`/predict` on 11+ points):** All-step autoencoder MSE fused with directed multi-hour kinematic rarities.
+- **Dark Ships (`/predict/gap` watchdog & reappearance):** Tactical 1–24 h underway silences (`1.5–30 m/s` implied dark transit speed inside AIS coverage, suppressing port visits and duplicate-MMSI teleports).
 
 ---
 
 ## 🧪 Evaluation
 
-The model was tested against the following synthetic anomaly patterns:
+In v2, synthetic testing is split into **three strictly separated suites** (injected on raw tracks before 600 s thinning, never averaged together) and reported with operational metrics (`PR-AUC`, `ROC-AUC`, `Recall @ fixed FAR`, event recall, time-to-detect, and false alarms per vessel-day):
 
-| Anomaly Type | Description |
-|---|---|
-| Speed spoof | Reported speed raised by 8-15 m/s over 10 points, while the positions stay as they were |
-| Course spoof | Reported course and heading reversed over 10 points of a moving ship |
-| Position jump | One position moved 5-20 km off the track |
-
-A window is labelled by its last point, the point the live API judges. Windows that hold an injected point but end on a normal one are left out of the scores, since they are neither clearly normal nor anomalous.
+| Suite | Anomalies Tested | What It Measures |
+|---|---|---|
+| **Suite 1 — Spoofing** | Subtle & strong speed spoofs, subtle (45°–90°) & 180° course spoofs, subtle (1.5–3.5 km) & large (5–20 km) jumps, gradual GPS drift (1.2–2.5 m/s) | Channel 1 reporting-fault sensitivity without threshold collapse |
+| **Suite 2 — Physics-Valid Behavior** | Sudden mid-voyage stop/drift, loitering/circling, erratic maneuvers, smooth U-turns (coordinates integrated cleanly so physics error ≈ 0) | What the neural net + multi-hour behavior model catch beyond physics |
+| **Suite 3 — Dark Ships** | 1.5–5 h underway AIS shutoffs (with and without off-course reappearance shifts) | Channel 3 tactical dark-transit detection vs natural gaps |
 
 ---
 
-## 📊 Results
+## 📊 Results (v2 3-Channel Pipeline)
 
-Full Baltic dataset, 150 epochs on a Colab T4 (the L4 had no free capacity). Test set: 200,000 windows sampled from the 367 test vessels, which were never used for training or thresholds, 3.1% of them anomalous.
+Trained on the full Baltic dataset (`--thin-step-s 600 --gru-units 16 --batch-size 4096 --lr 2e-3 --epochs 45`, all-step glitch filtering: 5,495,696 clean train windows; Colab T4 High-RAM; best `val_loss 0.00942`), then calibrated locally with glitch-shadow-filtered empirical rarity tables and equal 1/3 channel budgets (`total_far = 0.6%` → rarity threshold `2.70` per channel). All benchmark numbers below are reproduced by `python scripts/run_benchmarks.py --eval-samples 100000`, `scripts/evaluate_region.py`, and `scripts/replay_live.py` (which write JSON reports into the local gitignored `results/` directory).
 
-| Score | PR-AUC | Precision | Recall | F1 | False alarms on normal windows |
-|---|---|---|---|---|---|
-| **Hybrid (served by the API)** | **0.908** | 0.775 | **0.955** | 0.855 | 0.9% |
-| Physics rule alone | 0.898 | 0.849 | 0.937 | **0.891** | 0.5% |
-| Reconstruction error alone | 0.888 | 0.776 | 0.915 | 0.840 | 0.8% |
-| One-Class SVM (benchmark) | 0.609 | 0.559 | 0.648 | 0.600 | 1.6% |
+### Separated Baltic synthetic suites (whole-vessel sampled unseen test vessels)
 
-The hybrid ranks anomalies best (highest PR-AUC) and catches the most (recall 95.5%), but the physics rule alone has the best F1. All three injected patterns are disagreements between reported and actual motion, which is exactly what the physics rule measures, so this benchmark cannot show what the autoencoder adds beyond it: catching unusual movement that breaks no physical rule. The original paper reported 84.79% F1 (99.20% precision, 74.04% recall) with an earlier version of the code; the numbers above come from the corrected pipeline and are not directly comparable.
-
-### Real anomalies: DTU Danish waters
-
-The [DTU labelled set](https://data.dtu.dk/) (CC BY 4.0) has one day of Danish traffic around a collision on 13 December 2021, with 24 tracks labelled abnormal: the colliding ships, search-and-rescue and law-enforcement boats, and ships forced off course. 335 of its 423 tracks are long enough to score (11 points or more), including all 24 abnormal ones. A track's score is its highest window score.
-
-| Score, Baltic threshold | ROC-AUC | PR-AUC | Recall | Precision | Normal tracks flagged |
-|---|---|---|---|---|---|
-| Hybrid (served) | 0.856 | 0.486 | 0.83 | 0.30 | 14.8% |
-| Reconstruction alone | 0.881 | 0.477 | 0.83 | 0.32 | 13.8% |
-| Physics rule alone | 0.839 | 0.455 | 0.50 | 0.46 | 4.5% |
-
-A random guess scores 0.072 PR-AUC. Here the autoencoder matters: it catches 83% of abnormal tracks against 50% for the physics rule, mostly rescue and police boats whose movement is unusual but breaks no physics. The cost is false alarms.
-
-A regional threshold trades some of that recall for fewer false alarms. Averaged over 50 random half splits, calibrating on one half and scoring the other:
-
-| Threshold | Normal tracks flagged | Recall | Precision |
+| Suite | Legacy Baselines | v2 3-Channel Detector | Recall @ Shipped `2.70` Cutoff & Per-Pattern Caveats |
 |---|---|---|---|
-| Baltic (1.13) | 14.8% | 0.83 | 0.31 |
-| Regional, 1% of windows flagged (1.35) | 9.6% | 0.75 | 0.38 |
-| Regional, 0.5% of windows flagged (1.61) | 5.7% | 0.68 | 0.49 |
-| Regional, 0.2% of windows flagged (2.02) | 2.3% | 0.44 | 0.60 |
+| **Suite 1 — Spoofing** | Legacy physics: PR `0.758` / Rec@0.5% `58.9%` / FA/VD `0.103`<br>Legacy hybrid: PR `0.694` / Rec@0.5% `45.8%` / FA/VD `0.096` | **PR `0.845` / ROC `0.987` / Rec@0.5% `85.5%` / FA/VD `0.048`** | **@ shipped `2.70` (`0.10%` FAR): `70.9%` overall** (course reverse `98.5%`, subtle course `89.0%`, subtle speed `77.8%`, gradual drift `14.1%`). @0.5% FAR: course reverse **98.9%** (vs 82.1% physics / 67.7% hybrid), subtle course **97.8%** (vs 3.5% / 0.4%), subtle speed **88.6%** (vs 78.5% / 33.7%), gradual drift **59.0%** (vs 1.0% / 1.2%). |
+| **Suite 2 — Physics-Valid Behavior** | Legacy physics: PR `0.042` / ROC `0.714` / Rec@0.5% `0.2%` / Rec@5% `18.1%` | **Behavior v2: PR `0.098` / ROC `0.888` / Rec@0.5% `5.8%` / Rec@5% `37.3%`**<br>Multi-hour directed: PR `0.134` / ROC `0.901` / Rec@0.5% `6.5%` / Rec@5% `43.3%` | **@ shipped `2.70` (`0.26%` FAR): `4.2%` overall.** @5% FAR: sudden stop/drift **73.6%** (`77.5%` multi-hour), loitering/circling **47.2%** (`63.4%` multi-hour), erratic maneuvers **39.5%** (vs `64.2%` legacy physics / `75.3%` `turn_energy`), smooth U-turns **0.8%**. At `0.5%` FAR, `behavior_v2` recall is `5.8%` vs `13.5%` (`PR 0.202`) for `turn_energy` (`sum(\|turn\| × speed)`). |
+| **Suite 3 — Dark Ships** | `0%` (v1 discarded >1 h gaps) | **PR `0.067` / ROC `0.796` / Rec@0.5% `13.8%` / Rec@5% `60.1%`** | **@ shipped `2.70` (`0.21%` FAR): `3.7%` overall.** Injected before 600 s thinning (`218` gaps, `FA/VD 0.003` @ 0.5% FAR); filters duplicate-MMSI teleports (`>30 m/s`) and port visits (`<1.5 m/s`), catching **62.4%** of underway dark gaps and **57.4%** of dark-gap-with-shift events @ 5% FAR. |
 
-With 24 abnormal tracks from one day, each one moves recall by about 4 points.
+### Real-world labelled benchmarks: DTU Danish Waters (zero-shot, no context) & DTU Svalbard
 
-### Indian Ocean fine-tuning
+DTU Danish Waters is evaluated **zero-shot (`context=None`)** on both raw live-thinned tracks (`289` tracks, `21` abnormal, `12` service vessels) and the 600 s interpolated file (`335` tracks, `24` abnormal, `14` service vessels), reporting **all tracks** and **non-service tracks** (excluding AIS ship types `50–59`).
 
-We downloaded a week of Open Waters tracks (12–19 December 2026) across three boxes — South India/Sri Lanka (`5,72,15,82`), Mumbai/Arabian Sea (`15,66,25,76`), and Malacca/Singapore Strait (`-2,97,8,107`) — giving 1,461 clean vessels split 60/20/20 by vessel (876 train / 93,835 windows after dropping 1,004 last-step physics glitches, 292 validation / 30,676 windows, 293 held-out test / 28,741 windows).
+| Real Benchmark | Legacy Hybrid (v1) | v2 `ae_all_step` | v2 `behavior_v2` | v2 `v2_combined` | Multi-Hour Directed | Simple Baseline |
+|---|---|---|---|---|---|---|
+| **DTU Danish Raw (all, 21 abn)** — PR / ROC / Rec@5% | `0.593` / `0.903` / `61.9%` | **`0.653`** / `0.915` / **`76.2%`** | `0.605` / `0.908` / `71.4%` | `0.603` / `0.912` / `66.7%` | `0.560` / `0.906` / `61.9%` | `turn_energy`: `0.742` / `0.937` / `85.7%` |
+| **DTU Danish Raw (non-service, 9 abn)** — PR / ROC / Rec@5% | `0.317` / `0.812` / `22.2%` | **`0.362`** / `0.825` / **`55.6%`** | `0.345` / `0.815` / `44.4%` | `0.344` / `0.825` / `33.3%` | `0.199` / `0.814` / `44.4%` | `turn_energy`: `0.455` / `0.876` / `77.8%` |
+| **DTU Danish Interp 600 s (all, 24 abn)** — PR / ROC / Rec@5% | `0.501` / `0.839` / `54.2%` *(README v1: `0.486`)* | **`0.593`** / `0.856` / `54.2%` | `0.496` / **`0.863`** / **`58.3%`** | `0.306` / `0.837` / `41.7%` | `0.426` / `0.861` / `54.2%` | `turn_energy`: `0.530` / `0.879` / `62.5%` |
+| **DTU Danish Interp 600 s (non-service, 10 abn)** — PR / ROC / Rec@5% | `0.257` / `0.752` / `30.0%` | **`0.282`** / `0.775` / `30.0%` | `0.223` / `0.813` / `30.0%` | `0.124` / `0.777` / `20.0%` | `0.136` / `0.820` / `40.0%` | `turn_energy`: `0.264` / `0.847` / `60.0%` |
+| **DTU Svalbard Cable Breach (16 abn / 1,197)** — ROC (no ctx → w/ ctx) | `0.678` | `0.675` | `0.658 → 0.718` | `0.634 → 0.675` | `0.673 → 0.755` | `track_length`: `0.771` |
 
-Four 40-epoch fine-tuning variants were compared on Colab T4 High-RAM (`lr=2e-4` with Baltic replay ratios `0`, `1`, `2`, plus `lr=5e-5` with `1:1` replay) and selected strictly on validation metrics. Local-only fine-tuning (`--replay-ratio 0`, `lr=2e-4`) won on validation (Indian Ocean synthetic hybrid PR-AUC 0.707 → 0.776 and Baltic validation F1 0.889 → 0.894, with a small dip in Baltic validation PR-AUC 0.935 → 0.932 and Indian Ocean course-spoof recall 81.1% → 79.7%). Held-out test results across all four datasets:
+*Honest findings on real data:*
+- **DTU Danish:** `ae_all_step` beats v1 on every split (`0.653` vs `0.593` raw-all; `0.593` vs `0.501` interp-all; `55.6%` vs `22.2%` non-service recall @ 5% FAR). Combining spoofing + behavior (`v2_combined`) drops PR on the 600 s interpolated file (`0.306`) because there are no spoofing anomalies in DTU, so taking `max(spoofing, behavior)` adds spoofing noise to a behavior-only test; keep channel alerts separated in production. On raw DTU, the 1-line `turn_energy` baseline (`0.742` all / `0.455` non-service) still sets the bar to beat.
+- **DTU Svalbard:** Held-out unsupervised spatial context adds `+6` to `+8` ROC points (`0.673 → 0.755`), but recall at 5% FAR remains `0%` because the two abnormal trawlers sailed normal-looking trawling speeds repeatedly over a subsea cable — catching infrastructure tampering at low FAR requires explicit cable/zone geofences.
 
-| Evaluation (Hybrid score, Baltic threshold unless noted) | Baltic base | Fine-tuned (`replay=0`, `lr=2e-4`) | Fine-tuned (`replay=2`, `lr=2e-4`) |
-|---|---|---|---|
-| **Indian Ocean test** (293 ships) — normal windows flagged | 3.38% | **2.63%** | 3.37% |
-| **Indian Ocean test** — synthetic PR-AUC / F1 / course-spoof recall | 0.827 / 0.634 / 59.4% | **0.872 / 0.683** / 52.6% | 0.840 / 0.636 / **60.9%** |
-| **Indian Ocean test** (regional val threshold) — F1 / Recall / course-spoof | 0.674 / 54.4% / 0.0% | **0.737 / 62.4%** / 0.0% | 0.730 / 61.9% / 0.0% |
-| **South India** (143 ships unseen in train/val*) — normal flagged / F1 | 1.35% / 0.866 | **0.93% / 0.905** | 1.52% / 0.854 |
-| **Baltic test** (367 ships) — PR-AUC / F1 / FAR | **0.908** / 0.855 / **0.89%** | 0.890 / **0.856** / 0.92% | 0.907 / 0.853 / 0.96% |
-| **DTU Danish waters** (24 real abnormal) — PR-AUC / Caught / Flagged / F1 | 0.486 / **20/24** / 14.8% / 0.44 | 0.447 / 18/24 / **10.9%** / **0.47** | **0.491** / **20/24** / 14.8% / 0.44 |
+### Indian Ocean regional calibration & live AIS verification
 
-*\*53 of the 143 South India ships also appear in the Indian Ocean test split (90 are outside `indian_ocean.csv` completely), so those two rows are not independent.*
+Tested on a 7-day Open Waters sample across South India, Mumbai/Arabian Sea, and Malacca/Singapore Strait (`110` vessels fetched, `14,967` points with `vessel_type` and `nav_status`; `22` validation vessels / `1,275` windows used for regional calibration, `22` held-out test vessels / `732` windows):
+- **Held-out Indian Ocean spoofing (`evaluate_region.py`, `28` positive windows across 3 injected patterns — `speed_spoof_subtle`, `speed_spoof_strong`, `position_jump_large`; no course spoofs landed in this small 22-vessel split):** **PR-AUC `0.988`**, **ROC-AUC `0.999`**, **92.9% recall @ 0.1% FAR** (`threshold 3.10`, near the deployed `2.70` rarity cutoff) and **0.27%** normal spoofing flag rate. Caveats on this small sample: normal `v2_behavior_flag_rate` was `2.05%` (above the `0.2%` target due to 22-vessel sample variance), `suite2_behavior` had `0` eligible underway segments, and `suite3_dark_ship` (`3` positives) had `0%` recall @ 0.5% FAR (`33.3%` @ 5% FAR).
+- **Shadow replay (`108` vessels, `458.9` vessel-days):** **0.161 alert events/vessel-day** (`74` grouped events), **0** reappearance dark-ship alerts (using the base Baltic dark-ship fallback because regional calibration had `163 < 500` gaps — note that low regional corridor density scales down the offline reappearance score on this sparse sample, whereas the active silence watchdog still alerts cleanly); overall window flag rate `3.0%` (`1.37%` spoofing, `1.89%` behavior; `12.6%` underway vs `1.6%` moored/slow — largely vessels broadcasting `nav_status` At Anchor/Moored while underway).
+- **Live 65-second Singapore Strait stream test (`-2,97,8,107`):** Tracked **333 ships**, ran **25** 60-second-spaced `/predict/step` checks with **0 API errors / 0 queue drops / 0 fast-ferry false alarms**, and caught **1 deduplicated live event** (`MMSI 566726000` broadcasting `nav_status=5` Moored while moving at `8.9` knots; 2 alerts grouped into 1 event). Active dark-ship watchdog (`/predict/gap`) alerts at **`6.5 h+`** (12–15 kn), **`9.5 h+`** (10 kn), and **`17.5 h+`** (8 kn) on both Baltic and Indian Ocean (base fallback), while feed-outage duration is excluded from both the watchdog and post-outage `/predict/step` reappearance checks.
 
-**Trade-offs and caveats:**
-- **Adaptation vs. forgetting:** Local-only fine-tuning (`replay=0`) cuts held-out Indian Ocean false alarms by 22% (31% on the 143 South India ships) and raises synthetic Indian Ocean PR-AUC (+4.4 points) and F1 (+5.0 points) while keeping Baltic F1 unchanged (0.856). The cost is forgetting in European waters: Baltic PR-AUC drops 1.8 points (0.908 → 0.890) and DTU real-label PR-AUC drops 3.9 points (0.486 → 0.447; ROC-AUC 0.856 → 0.852; 18/24 caught vs 20/24, even though DTU F1 rises 0.44 → 0.47 from fewer false alarms).
-- **Replay variants:** `2:1` replay (`lr=2e-4`) matches the base on DTU (20/24, PR-AUC 0.491) and nearly matches Baltic PR-AUC (0.907), while giving smaller Indian Ocean gains (PR-AUC 0.827 → 0.840, regional F1 0.674 → 0.730, Baltic-threshold flag rate flat at 3.37%). `1:1` replay (`lr=2e-4`) drops to 19/24 on DTU (Baltic F1 0.851), and `1:1` at `lr=5e-5` lowers Baltic F1 to 0.836.
-- **Physics rule and regional threshold:** On Indian Ocean synthetic anomalies, the physics rule alone still achieves a higher F1 (0.780, 1.22% normal flagged) than the fine-tuned hybrid (0.683, 2.63%), but catches only 27.8% of course spoofs vs 52.6% for the fine-tuned hybrid. At the validation-calibrated regional threshold (`3.30` fine-tuned, `3.77` base), course-spoof recall falls to 0% for every model.
-- **Experimental limits:** There are no real labelled Indian Ocean anomalies, results come from a single training and injection seed, and `ft_r0_lr2e4` reached its best validation loss at epoch 40 of 40 (so it may not have fully converged). The Colab runs above filtered last-step physics glitches (1,004 windows); `finetune_autoencoder.py` was subsequently tightened to drop windows with a physics glitch at *any* of the 10 steps (5,441 windows on the same split).
+<details>
+<summary>Previous v1 baseline results (archived for comparison)</summary>
+
+Full Baltic v1 (150 epochs, 11 features, coupled `max()` score): Hybrid PR-AUC `0.908`, F1 `0.855` (physics alone `0.891`, OCSVM `0.609`). DTU interp600 Hybrid PR-AUC `0.486`, ROC-AUC `0.856`, Recall `0.83`, Precision `0.30`. Indian Ocean v1 fine-tuning (`replay=0`, 40 epochs): cut Indian Ocean flag rate `3.38% → 2.63%`, synthetic PR-AUC `0.827 → 0.872`, with `0%` course-spoof recall at the un-filtered regional threshold (`3.30`).
+
+</details>
 
 ---
 
