@@ -98,6 +98,28 @@ def normalize_vessel_type(val) -> str:
     return "unknown"
 
 
+def _safe_float_series(s: pd.Series) -> pd.Series:
+    """Convert a Series to float64 safely, coercing huge ints (>float64 max), booleans, and bad strings to NaN."""
+    if pd.api.types.is_bool_dtype(s):
+        return pd.Series(np.nan, index=s.index, dtype=np.float64)
+    if pd.api.types.is_numeric_dtype(s):
+        return s.astype(np.float64)
+    try:
+        out = pd.to_numeric(s, errors="coerce")
+        if pd.api.types.is_bool_dtype(out):
+            return pd.Series(np.nan, index=s.index, dtype=np.float64)
+        return out.astype(np.float64)
+    except (OverflowError, TypeError, ValueError):
+        def _coerce_one(v):
+            if isinstance(v, bool):
+                return np.nan
+            try:
+                return float(v)
+            except (TypeError, ValueError, OverflowError):
+                return np.nan
+        return pd.Series([_coerce_one(v) for v in s], index=s.index, dtype=np.float64)
+
+
 def clean_points(df, clip_speed: bool = False):
     """Fill missing heading from course (recording has_heading), drop unusable rows, sort by vessel then time.
 
@@ -112,16 +134,17 @@ def clean_points(df, clip_speed: bool = False):
         ts = ts.fillna(fallback)
     df["timestamp"] = ts
     for col in ("latitude", "longitude", "course", "heading"):
-        df[col] = pd.to_numeric(df[col], errors="coerce").astype(np.float64)
+        df[col] = _safe_float_series(df[col])
 
     no_heading = df["heading"].isna() | (df["heading"] >= 360) | (df["heading"] < 0)
     df["has_heading"] = (~no_heading).astype(np.float32)
     df.loc[no_heading, "heading"] = df.loc[no_heading, "course"]
 
-    raw_speed = pd.to_numeric(df["speed"], errors="coerce").astype(np.float64)
+    raw_speed = _safe_float_series(df["speed"])
     df["raw_speed"] = raw_speed
     if clip_speed:
-        speed_valid = raw_speed >= 0
+        # Cap at 1e6 m/s so float32 spoofing scores never overflow to JSON Infinity on fuzz inputs
+        speed_valid = (raw_speed >= 0) & np.isfinite(raw_speed) & (raw_speed <= 1e6)
         df["speed"] = raw_speed.clip(upper=MAX_SPEED_MS)
     else:
         speed_valid = raw_speed.between(0, MAX_SPEED_MS)
@@ -144,7 +167,9 @@ def clean_points(df, clip_speed: bool = False):
         df["vessel_class"] = "unknown"
 
     if "nav_status" in df.columns:
-        df["nav_status"] = pd.to_numeric(df["nav_status"], errors="coerce").fillna(-1).astype(np.int16)
+        nav_num = _safe_float_series(df["nav_status"])
+        nav_ok = np.isfinite(nav_num) & (nav_num >= -1) & (nav_num <= 15)
+        df["nav_status"] = np.where(nav_ok, nav_num, -1).astype(np.int16)
     else:
         df["nav_status"] = np.int16(-1)
 

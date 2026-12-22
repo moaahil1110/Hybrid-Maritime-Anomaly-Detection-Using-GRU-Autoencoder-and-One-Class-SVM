@@ -105,14 +105,42 @@ assert tp_res.status_code == 200 and tp_res.get_json()['channels']['spoofing']['
 outage_pt = dict(body['points'][1], timestamp='2018-01-01T09:10:00+00:00', latitude=body['points'][1]['latitude'] + 1.8)
 out_res = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][1], outage_pt], 'outage_s': 32400})
 assert out_res.status_code == 200 and out_res.get_json()['channels']['dark_ship']['raw'] == 0.0, out_res.get_json()
-# 10.1 h curved gap with 9 h outage (1.1 h real silence) must score strictly LOWER than outage_s=0 (never inflated!)
-bend_pt = dict(body['points'][1], timestamp='2018-01-01T10:16:00+00:00', latitude=body['points'][1]['latitude'] + 1.5, longitude=body['points'][1]['longitude'] + 0.6, course=(body['points'][1]['course'] + 15.0) % 360.0)
-no_out = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][1], bend_pt], 'outage_s': 0}).get_json()
-with_out = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][1], bend_pt], 'outage_s': 32400}).get_json()
-assert with_out['channels']['dark_ship']['raw'] < no_out['channels']['dark_ship']['raw'], (with_out, no_out)
+# 10.1 h gap with 9 h outage (1.1 h real silence): verify course_change & speed_change contributions scale by ~0.11
+base_10h = dict(body['points'][1], timestamp='2018-01-01T10:16:00+00:00', latitude=body['points'][1]['latitude'] + 1.5, longitude=body['points'][1]['longitude'] + 0.6)
+turn_10h = dict(base_10h, course=(body['points'][1]['course'] + 75.0) % 360.0)
+spd_10h = dict(base_10h, speed=body['points'][1]['speed'] + 20.0)
+raw_base_0 = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][1], base_10h], 'outage_s': 0}).get_json()['channels']['dark_ship']['raw']
+raw_turn_0 = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][1], turn_10h], 'outage_s': 0}).get_json()['channels']['dark_ship']['raw']
+raw_spd_0 = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][1], spd_10h], 'outage_s': 0}).get_json()['channels']['dark_ship']['raw']
+raw_base_out = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][1], base_10h], 'outage_s': 32400}).get_json()['channels']['dark_ship']['raw']
+res_turn_out = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][1], turn_10h], 'outage_s': 32400}).get_json()
+raw_turn_out = res_turn_out['channels']['dark_ship']['raw']
+raw_spd_out = client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][1], spd_10h], 'outage_s': 32400}).get_json()['channels']['dark_ship']['raw']
+assert (raw_turn_0 - raw_base_0) > 0.05 and (raw_turn_out - raw_base_out) < 0.2 * (raw_turn_0 - raw_base_0), (raw_turn_0 - raw_base_0, raw_turn_out - raw_base_out)
+assert (raw_spd_0 - raw_base_0) > 0.05 and (raw_spd_out - raw_base_out) < 0.2 * (raw_spd_0 - raw_base_0), (raw_spd_0 - raw_base_0, raw_spd_out - raw_base_out)
+assert raw_turn_out < raw_turn_0 and not res_turn_out['channels']['dark_ship']['flagged'], res_turn_out
 assert client.post('/predict/step', json={'mmsi': 123, 'points': body['points'][:2], 'outage_s': -10}).status_code == 400
 assert client.post('/predict/step', json={'mmsi': 123, 'points': body['points'][:2], 'outage_s': 'bad'}).status_code == 400
 assert client.post('/predict/step', json={'mmsi': 123, 'points': body['points'][:2], 'outage_s': True}).status_code == 400
+assert client.post('/predict/step', json={'mmsi': 123, 'points': body['points'][:2], 'outage_s': 10**400}).status_code == 400
+# Infinite / overflow speeds and huge ints / bad nav_status inside points must never 500 or emit JSON Infinity
+for bad_pt in (
+    dict(body['points'][1], speed='inf'),
+    dict(body['points'][1], speed=1e308),
+    dict(body['points'][1], speed=10**400),
+    dict(body['points'][1], latitude=10**400),
+):
+    assert client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][0], bad_pt]}).status_code == 422
+assert client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][0], dict(body['points'][1], nav_status='inf')]}).status_code == 200
+assert client.post('/predict/step', json={'mmsi': 123, 'points': [body['points'][0], dict(body['points'][1], nav_status=10**400)]}).status_code == 200
+# Booleans, non-finite numbers, 400-digit ints, and non-bool near_edge must return 400 across /predict/gap and bbox
+assert client.post('/predict/gap', json={'gap_s': True, 'speed_knots': 10, 'latitude': 10, 'longitude': 75}).status_code == 400
+assert client.post('/predict/gap', json={'gap_s': 7200, 'speed_knots': False, 'latitude': 10, 'longitude': 75}).status_code == 400
+assert client.post('/predict/gap', json={'gap_s': 7200, 'speed_knots': 10, 'latitude': 10, 'longitude': 75, 'nav_status': True}).status_code == 400
+assert client.post('/predict/gap', json={'gap_s': 'inf', 'speed_knots': 10, 'latitude': 10, 'longitude': 75}).status_code == 400
+assert client.post('/predict/gap', json={'gap_s': 10**400, 'speed_knots': 10, 'latitude': 10, 'longitude': 75}).status_code == 400
+assert client.post('/predict/gap', json={'gap_s': 7200, 'speed_knots': 10, 'latitude': 10, 'longitude': 75, 'near_edge': 'false'}).status_code == 400
+assert client.post('/predict/step', json={'mmsi': 123, 'points': body['points'][:2], 'bbox': [True, 1, 2, 3]}).status_code == 400
 # 11 pre-gap points + 1 isolated post-gap point must return 422 on /predict (never re-score stale pre-gap window)
 stale_full = client.post('/predict', json={'mmsi': 123, 'points': list(body['points']) + [dict(body['points'][-1], timestamp='2018-01-01T06:00:00+00:00')]})
 assert stale_full.status_code == 422, stale_full.get_json()

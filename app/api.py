@@ -14,7 +14,7 @@ from flask import Flask, request, jsonify
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from maritime_ad import config
-from maritime_ad.data import clean_points, extract_gap_events, motion_features, scale_windows
+from maritime_ad.data import _safe_float_series, clean_points, extract_gap_events, motion_features, scale_windows
 from maritime_ad.scoring import (
     EmpiricalCalibrator,
     active_dark_ship_score,
@@ -101,8 +101,29 @@ except Exception as e:
 def _prepare_points_df(points: list[dict], vessel_mmsi) -> pd.DataFrame:
     """Convert raw incoming AIS points (speed in knots) to clean DataFrame in m/s (keeping uncapped raw_speed)."""
     df = pd.DataFrame(points).assign(mmsi=vessel_mmsi)
-    df['speed'] = pd.to_numeric(df['speed'], errors='coerce') * config.KNOTS_TO_MS
+    df['speed'] = _safe_float_series(df['speed']) * config.KNOTS_TO_MS
     return clean_points(df, clip_speed=True)
+
+
+def _parse_finite_float(val, name: str) -> tuple[float | None, str | None]:
+    if isinstance(val, bool):
+        return None, f'{name} must be numeric'
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None, f'{name} must be numeric'
+    if not np.isfinite(out):
+        return None, f'{name} must be a finite number'
+    return out, None
+
+
+def _parse_strict_int(val, name: str) -> tuple[int | None, str | None]:
+    if isinstance(val, bool) or isinstance(val, float):
+        return None, f'{name} must be an integer'
+    try:
+        return int(val), None
+    except (TypeError, ValueError):
+        return None, f'{name} must be an integer'
 
 
 def _parse_bbox(raw_bbox):
@@ -111,13 +132,13 @@ def _parse_bbox(raw_bbox):
         return None, None
     if not isinstance(raw_bbox, list) or len(raw_bbox) != 4:
         return None, 'bbox must be a 4-element numeric list [min_lat, min_lon, max_lat, max_lon]'
-    try:
-        vals = tuple(float(v) for v in raw_bbox)
-    except (TypeError, ValueError):
-        return None, 'bbox values must be numeric'
-    if not all(np.isfinite(vals)):
-        return None, 'bbox values must be finite numbers'
-    return vals, None
+    vals = []
+    for v in raw_bbox:
+        num, err = _parse_finite_float(v, 'bbox values')
+        if err:
+            return None, err
+        vals.append(num)
+    return tuple(vals), None
 
 
 def _score_spoofing_raw(raw: float) -> dict:
@@ -185,13 +206,10 @@ def _score_behavior_channel(feats: pd.DataFrame, window: np.ndarray) -> dict:
 def _parse_outage_s(raw_val) -> tuple[float, str | None]:
     if raw_val is None:
         return 0.0, None
-    if isinstance(raw_val, bool):
-        return 0.0, 'outage_s must be numeric'
-    try:
-        val = float(raw_val)
-    except (TypeError, ValueError):
-        return 0.0, 'outage_s must be numeric'
-    if not np.isfinite(val) or val < 0.0:
+    val, err = _parse_finite_float(raw_val, 'outage_s')
+    if err:
+        return 0.0, err
+    if val < 0.0:
         return 0.0, 'outage_s must be a non-negative finite number'
     return val, None
 
@@ -214,8 +232,11 @@ def _score_dark_ship_channel(clean_df: pd.DataFrame, bbox=None, outage_s: float 
         score_gaps = score_gaps.copy()
         score_gaps["gap_s"] = eff_gap_s
         score_gaps["gap_hours"] = eff_gap_s / 3600.0
-        # Proportionally scale DR offset so outage-accumulated lane curvature isn't divided by short effective travel
+        # Proportionally scale DR offset and course/speed deltas so maneuvers during a feed outage
+        # do not inflate the shorter post-outage silence score.
         score_gaps["dr_offset_m"] = score_gaps["dr_offset_m"].to_numpy(dtype=np.float64) * scale
+        score_gaps["course_change_deg"] = score_gaps["course_change_deg"].to_numpy(dtype=np.float64) * scale
+        score_gaps["speed_change_ms"] = score_gaps["speed_change_ms"].to_numpy(dtype=np.float64) * scale
         score_gaps = score_gaps[score_gaps["gap_s"] > config.TRACK_GAP_S]
     raw = float(dark_ship_score(score_gaps).max()) if len(score_gaps) > 0 else 0.0
     if V2_ENABLED:
@@ -316,18 +337,28 @@ def predict_gap():
         required = {'gap_s', 'speed_knots', 'latitude', 'longitude'}
         if not isinstance(body, dict) or not (required <= body.keys()):
             return jsonify({'error': f'Expected JSON object with {", ".join(sorted(required))}'}), 400
-        try:
-            gap_s = float(body['gap_s'])
-            speed_knots = float(body['speed_knots'])
-            lat = float(body['latitude'])
-            lon = float(body['longitude'])
-            nav_status = int(body.get('nav_status', -1))
-        except (TypeError, ValueError):
-            return jsonify({'error': 'gap_s, speed_knots, latitude, longitude, and nav_status must be numeric'}), 400
+        gap_s, err = _parse_finite_float(body['gap_s'], 'gap_s')
+        if err:
+            return jsonify({'error': err}), 400
+        speed_knots, err = _parse_finite_float(body['speed_knots'], 'speed_knots')
+        if err:
+            return jsonify({'error': err}), 400
+        lat, err = _parse_finite_float(body['latitude'], 'latitude')
+        if err:
+            return jsonify({'error': err}), 400
+        lon, err = _parse_finite_float(body['longitude'], 'longitude')
+        if err:
+            return jsonify({'error': err}), 400
+        nav_status, err = _parse_strict_int(body.get('nav_status', -1), 'nav_status')
+        if err:
+            return jsonify({'error': err}), 400
         if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0 and gap_s >= 0.0 and speed_knots >= 0.0):
             return jsonify({'error': 'Out-of-range coordinates, gap_s, or speed_knots'}), 400
 
-        near_edge = bool(body.get('near_edge', False))
+        raw_near_edge = body.get('near_edge', False)
+        if not isinstance(raw_near_edge, bool):
+            return jsonify({'error': 'near_edge must be a boolean'}), 400
+        near_edge = raw_near_edge
         near_hub = bool(context_model.is_near_hub([lat], [lon])[0]) if context_model is not None else False
 
         raw = active_dark_ship_score(

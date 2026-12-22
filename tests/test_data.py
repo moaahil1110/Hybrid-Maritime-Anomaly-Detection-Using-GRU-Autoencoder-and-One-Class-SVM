@@ -547,3 +547,114 @@ def test_replay_live_preserves_zero_heading_and_nav_status(tmp_path):
     assert df["heading"].iloc[0] == 0.0 and df["has_heading"].iloc[0] == 1.0
     assert df["nav_status"].iloc[0] == 0
     assert df["timestamp"].iloc[0].microsecond == 456000
+
+
+def test_demo_html_per_channel_alerts_score_recompute_and_xss():
+    import shutil
+    import subprocess
+    import pytest
+
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+
+    js = r"""
+const fs = require("fs"), vm = require("vm");
+const html = fs.readFileSync("app/demo.html", "utf8");
+const m = html.match(/<script>([\s\S]*?)<\/script>/);
+if (!m) throw new Error("Missing <script> tag in app/demo.html");
+const handlers = {}, markers = {};
+const mkEl = () => ({
+  textContent: "", className: "", children: [],
+  prepend(c) { this.children.unshift(c); },
+  removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+  get lastChild() { return this.children[this.children.length - 1]; },
+  appendChild(c) { this.children.push(c); },
+});
+const sandbox = {
+  console,
+  document: { getElementById: () => mkEl(), createElement: () => mkEl(), createTextNode: s => String(s) },
+  L: {
+    map: () => ({ setView() { return this; } }),
+    tileLayer: () => ({ addTo() { return this; } }),
+    circleMarker: (ll, opts) => {
+      const mk = {
+        _opts: { ...opts }, _popup: "",
+        bindPopup(h) { this._popup = h; },
+        getPopup() { return { setContent: h => { this._popup = h; } }; },
+        setLatLng() { return this; },
+        setStyle(s) { Object.assign(this._opts, s); return this; },
+        addTo() { return this; },
+      };
+      markers.last = mk;
+      return mk;
+    },
+    polyline: () => ({ addTo() { return this; }, setLatLngs() { return this; }, setStyle() { return this; } }),
+  },
+  io: () => ({ on(ev, fn) { handlers[ev] = fn; } }),
+};
+vm.runInNewContext(m[1], sandbox);
+
+// 1. Initial position + XSS escaping in both position and update popups
+handlers.vessel_position({ mmsi: "<img src=x onerror=alert(1)>", point: { latitude: 10, longitude: 75, speed: 10, course: 90 } });
+if (markers.last._popup.includes("<img")) throw new Error("Unescaped XSS in position popup");
+handlers.update({
+  mmsi: "<img src=x onerror=alert(1)>",
+  point: { latitude: 10.005, longitude: 75.005, speed: 10, course: 90 },
+  is_anomaly: true, hybrid_score: 1.5,
+  reason: "Spoofing: <script>alert(1)</script>",
+  triggered_channels: ["spoofing"], checked_channels: ["spoofing", "dark_ship"],
+  channels: { spoofing: { flagged: true, rarity: 4.05, threshold: 2.7 }, dark_ship: { flagged: false, rarity: 0.0, threshold: 2.7 } },
+});
+if (markers.last._popup.includes("<img") || markers.last._popup.includes("<script>")) {
+  throw new Error("Unescaped XSS in update popup: " + markers.last._popup);
+}
+
+// 2. Full check flags BOTH spoofing (ratio 2.5) and behavior (ratio 1.2) -> red marker
+handlers.update({
+  mmsi: 111, point: { latitude: 10.01, longitude: 75.01, speed: 10, course: 90 },
+  is_anomaly: true, hybrid_score: 2.5,
+  reason: "Spoofing: Motion Disagrees (10.0 m/s off) | Behavior: Atypical Trajectory (rarity 3.24)",
+  triggered_channels: ["spoofing", "behavior"], checked_channels: ["spoofing", "behavior", "dark_ship"],
+  channels: {
+    spoofing: { flagged: true, rarity: 6.75, threshold: 2.7 },
+    behavior: { flagged: true, rarity: 3.24, threshold: 2.7 },
+    dark_ship: { flagged: false, rarity: 0.0, threshold: 2.7 },
+  },
+});
+if (markers.last._opts.color !== "#e74c3c") throw new Error("Expected red after multi-channel alert");
+
+// 3. Position tick preserves red marker
+handlers.vessel_position({ mmsi: 111, point: { latitude: 10.015, longitude: 75.015, speed: 10, course: 90 } });
+if (markers.last._opts.color !== "#e74c3c") throw new Error("vessel_position wiped red marker");
+
+// 4. Normal /predict/step clears spoofing -> marker stays red, old Spoofing reason dropped, score drops to 1.2
+handlers.update({
+  mmsi: 111, point: { latitude: 10.02, longitude: 75.02, speed: 10, course: 90 },
+  is_anomaly: false, hybrid_score: 0.1, reason: "Normal",
+  triggered_channels: [], checked_channels: ["spoofing", "dark_ship"],
+  channels: {
+    spoofing: { flagged: false, rarity: 0.1, threshold: 2.7 },
+    dark_ship: { flagged: false, rarity: 0.0, threshold: 2.7 },
+  },
+});
+if (markers.last._opts.color !== "#e74c3c") throw new Error("Normal step wiped behavior alert");
+if (markers.last._popup.includes("Motion Disagrees")) throw new Error("Stale Spoofing reason remained");
+if (!markers.last._popup.includes("Behavior: Atypical Trajectory")) throw new Error("Behavior reason lost");
+if (!markers.last._popup.includes("Score: 1.2<br>")) throw new Error("Score not recomputed: " + markers.last._popup);
+
+// 5. Normal /predict full check clears behavior -> marker turns blue
+handlers.update({
+  mmsi: 111, point: { latitude: 10.03, longitude: 75.03, speed: 10, course: 90 },
+  is_anomaly: false, hybrid_score: 0.25, reason: "Normal",
+  triggered_channels: [], checked_channels: ["spoofing", "behavior", "dark_ship"],
+  channels: {
+    spoofing: { flagged: false, rarity: 0.1, threshold: 2.7 },
+    behavior: { flagged: false, rarity: 0.675, threshold: 2.7 },
+    dark_ship: { flagged: false, rarity: 0.0, threshold: 2.7 },
+  },
+});
+if (markers.last._opts.color !== "#3498db") throw new Error("Full normal check did not clear marker to blue");
+if (!markers.last._popup.includes("Score: 0.25<br>")) throw new Error("Cleared score mismatch");
+"""
+    res = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, res.stdout + res.stderr
