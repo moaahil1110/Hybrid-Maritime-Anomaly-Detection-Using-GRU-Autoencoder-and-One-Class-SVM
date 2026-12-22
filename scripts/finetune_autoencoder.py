@@ -1,30 +1,9 @@
 """Fine-tune the pretrained GRU autoencoder on local AIS traffic (with optional Baltic replay).
 
-The Baltic model flags normal traffic too often in other seas (e.g. slower
-coastal ships, anchored vessels swinging at anchor, sparser reporting intervals).
-Raising the alert threshold hides that shift at the cost of recall. This script
-instead adapts the existing autoencoder weights on local vessels, optionally
-mixing in Baltic training windows (--replay-ratio) when preserving Baltic-domain
-ranking matters more than local adaptation.
-
-Data discipline:
-  - Keeps the base StandardScaler unchanged so pretrained weights stay calibrated.
-  - Splits local vessels 60/20/20 (train/val/test) via split_by_vessel; test
-    vessels are never touched here.
-  - Drops obviously physics-breaking windows from local *training* data only, so
-    GPS/AIS glitches in live coastal feeds are not learned as normal.
-  - Reuses the exact Baltic train/val vessel split from base training_config.json.
-
-Input:
-  Base model folder (--base-model-dir, default models/baltic-base)
-  Local AIS CSV in the training format (from scripts/fetch_openwaters.py)
-  Baltic CSV at MARITIME_DATA_CSV (only read when --replay-ratio > 0)
-Output, in --out-model-dir (default MARITIME_MODEL_DIR):
-  final_autoencoder_model.keras, gru_encoder.keras, final_data_scaler.pkl,
-  training_config.json (preserving base split settings + adding finetune metadata)
-
-Usage:  python scripts/finetune_autoencoder.py data/indian_ocean.csv [--epochs 40]
-Run scripts/train_detector.py afterwards to update thresholds and metrics.
+Updated for v2:
+  - Targets SCORE_FEATURES only (log_dt, has_heading, is_moving are conditioning inputs).
+  - Filters local training windows using all-step trapezoidal + hard physics error.
+  - Respects thin_step_s from the base training_config.json so spacing matches.
 """
 
 # %% Setup
@@ -52,10 +31,10 @@ parser.add_argument("--epochs", type=int, default=40, help="maximum fine-tuning 
 parser.add_argument("--batch-size", type=int, default=512)
 parser.add_argument("--lr", type=float, default=2e-4, help="Adam learning rate")
 parser.add_argument("--replay-ratio", type=float, default=0.0,
-                    help="Baltic training windows replayed per local training window (default 0; e.g. 1.0 or 2.0 to preserve Baltic ranking)")
+                    help="Baltic training windows replayed per local training window (default 0)")
 parser.add_argument("--physics-cap", type=float, default=None,
-                    help="drop local training windows whose max per-step physics score reaches this cap in m/s "
-                         "(default: base detector physics_threshold; 0 disables)")
+                    help="drop local training windows whose max per-step physics error reaches this cap in m/s "
+                         "(default: base detector glitch_cap or physics_threshold; 0 disables)")
 parser.add_argument("--seed", type=int, default=config.SEED, help="seed for local vessel split and sampling")
 parser.add_argument("--overwrite-base", action="store_true",
                     help="allow writing fine-tuned artifacts back into --base-model-dir")
@@ -78,8 +57,16 @@ from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
 from tensorflow.keras.models import Model
 from tensorflow.keras.optimizers import Adam
 
-from maritime_ad.data import load_ais, make_windows, motion_features, sample_vessels, scale_windows, split_by_vessel
-from maritime_ad.scoring import max_physics_score
+from maritime_ad.data import (
+    load_ais,
+    make_windows,
+    motion_features,
+    sample_vessels,
+    scale_windows,
+    split_by_vessel,
+    thin_tracks,
+)
+from maritime_ad.scoring import max_spoofing_in_windows
 
 np.random.seed(args.seed)
 tf.random.set_seed(args.seed)
@@ -90,32 +77,46 @@ config.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 base_train_cfg = json.loads((args.base_model_dir / config.TRAINING_CONFIG_FILE).read_text())
 det_cfg_path = args.base_model_dir / config.DETECTOR_CONFIG_FILE
 base_det_cfg = json.loads(det_cfg_path.read_text()) if det_cfg_path.exists() else {}
-if args.physics_cap is None and "physics_threshold" not in base_det_cfg:
-    print(f"WARNING: {det_cfg_path} missing or lacks physics_threshold; "
-          "glitch filtering disabled (pass --physics-cap to set one).", file=sys.stderr)
-physics_cap = args.physics_cap if args.physics_cap is not None else base_det_cfg.get("physics_threshold", 0.0)
+if args.physics_cap is None:
+    physics_cap = base_det_cfg.get("glitch_cap", base_det_cfg.get("physics_threshold", 0.0))
+    if not physics_cap:
+        print(f"WARNING: {det_cfg_path} missing glitch_cap/physics_threshold; glitch filtering disabled.", file=sys.stderr)
+else:
+    physics_cap = args.physics_cap
 
+thin_step_s = float(base_train_cfg.get("thin_step_s", 0.0))
 scaler = joblib.load(args.base_model_dir / config.SCALER_FILE)
 autoencoder = tf.keras.models.load_model(args.base_model_dir / config.AUTOENCODER_FILE)
+SCORE_IDX = list(config.SCORE_FEATURE_INDICES)
+targets_only = autoencoder.output_shape[-1] == len(SCORE_IDX)
+
+
+def _targets(S):
+    return S[:, :, SCORE_IDX] if targets_only else S
+
 
 print("Base model:", args.base_model_dir)
 print("Out model: ", args.out_model_dir)
 print("Local CSV: ", args.local_csv)
 
-# %% Load local traffic and split strictly by vessel (test vessels are never touched here)
+# %% Load local traffic and split strictly by vessel
 local_df = load_ais(args.local_csv)
+if thin_step_s > 0:
+    local_df = thin_tracks(local_df, thin_step_s)
 loc_train, loc_val, loc_test = split_by_vessel(local_df, seed=args.seed)
 del local_df
 
-X_loc_train, _ = make_windows(motion_features(loc_train))
-X_loc_val, _ = make_windows(motion_features(loc_val))
+tr_feats = motion_features(loc_train)
+va_feats = motion_features(loc_val)
+X_loc_train, _, tr_end = make_windows(tr_feats, return_end_indices=True)
+X_loc_val, _ = make_windows(va_feats)
 if len(X_loc_train) == 0 or len(X_loc_val) == 0:
     sys.exit(f"Not enough local windows to fine-tune (train={len(X_loc_train)}, val={len(X_loc_val)})")
 
 raw_loc_train = len(X_loc_train)
 dropped_glitches = 0
 if physics_cap and physics_cap > 0:
-    clean = max_physics_score(X_loc_train) < physics_cap
+    clean = max_spoofing_in_windows(tr_feats, tr_end) < physics_cap
     dropped_glitches = int((~clean).sum())
     X_loc_train = X_loc_train[clean]
     if len(X_loc_train) == 0:
@@ -130,11 +131,13 @@ S_loc_train = scale_windows(X_loc_train, scaler)
 S_loc_val = scale_windows(X_loc_val, scaler)
 del X_loc_train, X_loc_val
 
-# %% Mix with Baltic replay windows from the original training vessels (optional)
+# %% Mix with Baltic replay windows (optional)
 S_bal_val = None
 replay_windows = 0
 if args.replay_ratio > 0:
     bal_df = sample_vessels(load_ais(config.DATA_CSV), base_train_cfg["sample_vessels"], seed=base_train_cfg["seed"])
+    if thin_step_s > 0:
+        bal_df = thin_tracks(bal_df, thin_step_s)
     bal_train, bal_val, _ = split_by_vessel(bal_df, seed=base_train_cfg["seed"])
     del bal_df
 
@@ -157,21 +160,19 @@ else:
     S_val = S_loc_val
     print("Baltic replay: disabled (--replay-ratio 0)")
 
-# %% Measure baseline validation MSE, fine-tune, then re-measure
+# %% Fine-tune
 autoencoder.compile(optimizer=Adam(learning_rate=args.lr), loss="mean_squared_error")
 
-local_val_before = float(autoencoder.evaluate(S_loc_val, S_loc_val, batch_size=4096, verbose=0))
-baltic_val_before = (float(autoencoder.evaluate(S_bal_val, S_bal_val, batch_size=4096, verbose=0))
+local_val_before = float(autoencoder.evaluate(S_loc_val, _targets(S_loc_val), batch_size=4096, verbose=0))
+baltic_val_before = (float(autoencoder.evaluate(S_bal_val, _targets(S_bal_val), batch_size=4096, verbose=0))
                      if S_bal_val is not None else None)
-print(f"Before fine-tune — local val MSE: {local_val_before:.5f}"
-      + (f", Baltic val MSE: {baltic_val_before:.5f}" if baltic_val_before is not None else ""))
 
 history = autoencoder.fit(
     S_train,
-    S_train,
+    _targets(S_train),
     epochs=args.epochs,
     batch_size=args.batch_size,
-    validation_data=(S_val, S_val),
+    validation_data=(S_val, _targets(S_val)),
     callbacks=[
         ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=3, verbose=1),
         EarlyStopping(monitor="val_loss", patience=8, restore_best_weights=True, verbose=1),
@@ -179,14 +180,19 @@ history = autoencoder.fit(
     verbose=1 if INTERACTIVE else 2,
 )
 
-local_val_after = float(autoencoder.evaluate(S_loc_val, S_loc_val, batch_size=4096, verbose=0))
-baltic_val_after = (float(autoencoder.evaluate(S_bal_val, S_bal_val, batch_size=4096, verbose=0))
+local_val_after = float(autoencoder.evaluate(S_loc_val, _targets(S_loc_val), batch_size=4096, verbose=0))
+baltic_val_after = (float(autoencoder.evaluate(S_bal_val, _targets(S_bal_val), batch_size=4096, verbose=0))
                     if S_bal_val is not None else None)
-print(f"After fine-tune  — local val MSE: {local_val_after:.5f}"
-      + (f", Baltic val MSE: {baltic_val_after:.5f}" if baltic_val_after is not None else ""))
 
 # %% Save fine-tuned models, unchanged scaler, and updated training config
-encoder = Model(autoencoder.input, autoencoder.get_layer("encoder").output, name="gru_encoder")
+try:
+    enc_out = autoencoder.get_layer("encoder").output
+except ValueError:
+    h2 = autoencoder.get_layer("decoder").output
+    enc_out = tf.keras.layers.Reshape((int(h2.shape[-1]),), name="encoder")(
+        tf.keras.layers.Cropping1D((config.SEQ_LEN - 1, 0), name="last_step")(h2)
+    )
+encoder = Model(autoencoder.input, enc_out, name="gru_encoder")
 autoencoder.save(args.out_model_dir / config.AUTOENCODER_FILE)
 encoder.save(args.out_model_dir / config.ENCODER_FILE)
 joblib.dump(scaler, args.out_model_dir / config.SCALER_FILE)
@@ -221,7 +227,6 @@ updated_cfg["finetune"] = {
 }
 (args.out_model_dir / config.TRAINING_CONFIG_FILE).write_text(json.dumps(updated_cfg, indent=2))
 print(f"Best epoch {best_epoch} of {len(val_loss)}, val_loss {min(val_loss):.5f}")
-print("Models saved to", args.out_model_dir)
 
 # %% Plot the fine-tuning curve
 plt.figure(figsize=(8, 5))
@@ -236,4 +241,3 @@ plt.savefig(config.RESULTS_DIR / "finetune_loss.png", bbox_inches="tight")
 if INTERACTIVE:
     plt.show()
 plt.close()
-print("Plot saved to", config.RESULTS_DIR / "finetune_loss.png")
