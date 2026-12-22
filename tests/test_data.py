@@ -662,9 +662,7 @@ if (!markers.last._popup.includes("Score: 0.25<br>")) throw new Error("Cleared s
 
 
 def test_behavior_blend_uses_turns_and_keeps_stops():
-    quiet, turning, stopped, neural_only = combine_behavior_rarities(
-        [0.2, 0.2, 0.2, 3.0], [0.2, 0.2, 3.0, 0.2], [0.2, 3.0, 0.0, 0.2]
+    blended = combine_behavior_rarities(
+        [0.2, 0.2, 0.2, 3.0, 0.4], [0.2, 0.2, 3.0, 0.2, 2.0], [0.2, 3.0, 0.0, 0.2, 3.0]
     )
-    assert turning > quiet + 2.5
-    assert abs(stopped - 3.75) < 1e-9
-    assert quiet < neural_only < turning
+    np.testing.assert_allclose(blended, [0.4, 3.2, 3.75, 1.1, 4.6])

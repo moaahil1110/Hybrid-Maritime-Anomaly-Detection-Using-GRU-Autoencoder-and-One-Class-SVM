@@ -3,7 +3,7 @@
 Fixes the v1 regional calibration bug (where ~1.2% raw AIS glitches pushed a single
 coupled quantile threshold to 3.3-3.8 and collapsed course-spoof recall to 0%):
   1. Filters hard physics glitches (>= glitch_cap m/s) BEFORE fitting clean regional
-     EmpiricalCalibrator tables for Spoofing, Behavior (AE + multi-hour), and Dark Ship.
+     EmpiricalCalibrator tables for Spoofing, Behavior (AE + multi-hour + turn energy), and Dark Ship.
   2. Calibrates each channel independently with equal 1/3 share of the target FAR budget.
   3. Fits a regional MaritimeContext (local ports/anchorages and shipping corridors) and
      saves it to context_<region>.pkl inside MARITIME_MODEL_DIR.

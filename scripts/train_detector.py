@@ -183,7 +183,7 @@ if step_clean_mask.sum() < 50:
     step_clean_mask = np.ones(len(va_feats), dtype=bool)
 cal_spoofing = EmpiricalCalibrator.fit(va_spoof_step[step_clean_mask])
 
-# Channel 2 calibrators (short-window AE + directed multi-hour -> combined behavior rarity)
+# Channel 2 calibrators (short-window AE + directed multi-hour + turn energy -> combined behavior rarity)
 cal_ae = EmpiricalCalibrator.fit(va_ae_all[clean_va_mask])
 cal_mh = EmpiricalCalibrator.fit(va_mh_raw[clean_va_mask])
 va_turn = turn_energy_baseline(X_val_clean)
