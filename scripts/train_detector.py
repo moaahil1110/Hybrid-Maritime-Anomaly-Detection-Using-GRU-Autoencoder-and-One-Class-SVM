@@ -130,11 +130,12 @@ for extra in training_config.get("extra_csvs", []):
 df_train_raw = pd.concat(tr_parts, ignore_index=True)
 df_val_raw = pd.concat(va_parts, ignore_index=True)
 df_test_raw = pd.concat(te_parts, ignore_index=True)
-del tr_parts, va_parts, te_parts
+del tr_parts, va_parts, te_parts, b_tr, b_va, b_te
 
 df_train = thin_tracks(df_train_raw, THIN_STEP_S) if THIN_STEP_S > 0 else df_train_raw
 df_val = thin_tracks(df_val_raw, THIN_STEP_S) if THIN_STEP_S > 0 else df_val_raw
 df_test = thin_tracks(df_test_raw, THIN_STEP_S) if THIN_STEP_S > 0 else df_test_raw
+del df_train_raw, df_val_raw  # large on the full Baltic data and not used again
 
 # %% Fit unsupervised spatial context (ports/anchorages & corridors) + multi-hour behavior model on training tracks
 context_model = MaritimeContext.fit(df_train)
@@ -143,18 +144,17 @@ print(f"Context model: {len(context_model.hub_coords_rad)} stationary hubs, "
       f"{len(context_model.corridor_coords_rad)} corridor cells")
 
 tr_feats = motion_features(df_train)
-X_train, _, tr_end = make_windows(tr_feats, return_end_indices=True)
-if args.glitch_cap > 0 and len(X_train) > 0:
-    clean_tr_mask = max_spoofing_in_windows(tr_feats, tr_end) < args.glitch_cap
-    X_train_clean = X_train[clean_tr_mask]
-    tr_end_clean = tr_end[clean_tr_mask]
-else:
-    X_train_clean, tr_end_clean = X_train, tr_end
+# Keep only window end positions: the full window array is ~2.6 GB and only the SVM benchmark needs a few of them
+tr_end_clean = make_windows(tr_feats, return_end_indices=True)[2]
+if args.glitch_cap > 0 and len(tr_end_clean) > 0:
+    tr_end_clean = tr_end_clean[max_spoofing_in_windows(tr_feats, tr_end_clean) < args.glitch_cap]
 
 mh_tr_all = multi_hour_behavior_features(tr_feats, context=context_model)
 behavior_model = MultiHourBehaviorModel(seed=SEED).fit(mh_tr_all[tr_end_clean], seed=SEED)
 joblib.dump(behavior_model, config.MODEL_DIR / config.BEHAVIOR_MODEL_FILE)
 print("Multi-hour behavior model saved to", config.MODEL_DIR / config.BEHAVIOR_MODEL_FILE)
+tr_points = tr_feats[config.FEATURES].to_numpy(dtype=np.float32)
+del tr_feats, mh_tr_all
 
 # %% Load trained autoencoder, encoder, and FeatureScaler
 scaler = joblib.load(config.MODEL_DIR / config.SCALER_FILE)
@@ -236,8 +236,9 @@ S_val_leg = scale_windows(X_val_leg, scaler)
 S_test_leg = scale_windows(X_test_leg, scaler)
 
 svm = None
-if args.svm_train_samples > 0 and len(X_train_clean) > 0:
-    (X_svm_tr,) = _subsample((X_train_clean,), args.svm_train_samples)
+if args.svm_train_samples > 0 and len(tr_end_clean) > 0:
+    (svm_end,) = _subsample((tr_end_clean,), args.svm_train_samples)
+    X_svm_tr = tr_points[svm_end[:, None] + np.arange(-config.SEQ_LEN + 1, 1)]
     S_svm_tr = scale_windows(X_svm_tr, scaler)
     svm = OneClassSVM(kernel="rbf", gamma="scale", nu=NU).fit(encoder.predict(S_svm_tr, batch_size=4096, verbose=0))
 

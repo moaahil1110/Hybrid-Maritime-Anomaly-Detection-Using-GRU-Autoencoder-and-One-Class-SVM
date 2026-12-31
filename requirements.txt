@@ -1,5 +1,5 @@
 # Training scripts (scripts/) and shared code (maritime_ad/)
-numpy
+numpy<2.6   # NumPy 2.6.0 stops TensorFlow 2.21 and 2.22 from importing
 pandas
 scikit-learn
 joblib

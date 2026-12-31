@@ -151,17 +151,39 @@ scaler = FeatureScaler().fit(X_train.reshape(-1, X_train.shape[-1]))
 joblib.dump(scaler, config.MODEL_DIR / config.SCALER_FILE)
 
 X_train_scaled = scale_windows(X_train, scaler)
+del X_train
 X_val_scaled = scale_windows(X_val, scaler)
-del X_train, X_val
-
-# Shuffle pooled training windows so batches mix regions
-rng = np.random.default_rng(SEED)
-perm = rng.permutation(len(X_train_scaled))
-X_train_scaled = X_train_scaled[perm]
-
-Y_train = X_train_scaled[:, :, SCORE_IDX]
-Y_val = X_val_scaled[:, :, SCORE_IDX]
+del X_val
 print("Scaler saved to", config.MODEL_DIR / config.SCALER_FILE)
+
+
+class WindowBatches(tf.keras.utils.PyDataset):
+    """Serve (window, kinematic target) batches straight from one array.
+
+    Passing full arrays to fit() makes TensorFlow copy them, which needs more than 15 GB on the
+    full Baltic data. Reading batches by index keeps a single copy of the windows in memory.
+    """
+
+    def __init__(self, windows, batch_size, shuffle_seed=None):
+        super().__init__()
+        self.windows = windows
+        self.batch_size = batch_size
+        self.rng = None if shuffle_seed is None else np.random.default_rng(shuffle_seed)
+        self.order = np.arange(len(windows))
+        self.on_epoch_end()
+
+    def __len__(self):
+        return int(np.ceil(len(self.windows) / self.batch_size))
+
+    def __getitem__(self, i):
+        rows = self.order[i * self.batch_size:(i + 1) * self.batch_size]
+        batch = self.windows[rows]
+        return batch, batch[:, :, SCORE_IDX]
+
+    def on_epoch_end(self):
+        if self.rng is not None:  # reshuffle every epoch, which also mixes pooled regions
+            self.rng.shuffle(self.order)
+
 
 # %% Build and train the model (output predicts SCORE_FEATURES only — log_dt/flags are conditioning inputs)
 inputs = Input(shape=(config.SEQ_LEN, len(config.FEATURES)), name="window")
@@ -185,11 +207,9 @@ autoencoder.compile(optimizer=Adam(learning_rate=args.lr), loss="mean_squared_er
 autoencoder.summary()
 
 history = autoencoder.fit(
-    X_train_scaled,
-    Y_train,
+    WindowBatches(X_train_scaled, args.batch_size, shuffle_seed=SEED),
     epochs=args.epochs,
-    batch_size=args.batch_size,
-    validation_data=(X_val_scaled, Y_val),
+    validation_data=WindowBatches(X_val_scaled, args.batch_size),
     callbacks=[
         ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=5, verbose=1),
         EarlyStopping(monitor="val_loss", patience=15, restore_best_weights=True, verbose=1),
@@ -216,6 +236,7 @@ training_config = {
     "best_epoch": best_epoch,
     "best_val_loss": float(min(val_loss)),
     "batch_size": args.batch_size,
+    "learning_rate": args.lr,
     "features": config.FEATURES,
     "score_features": list(config.SCORE_FEATURES),
     "dropped_glitches": total_dropped,

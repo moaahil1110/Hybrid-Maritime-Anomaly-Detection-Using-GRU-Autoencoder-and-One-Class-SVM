@@ -58,12 +58,17 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
+`requirements-lock.txt` pins the exact versions the published model was rebuilt with (Python 3.13). Use it in place of `requirements.txt` if a newer package release causes trouble.
+
 ---
 
 ## 🗂️ Repository Layout
 
 ```
 scripts/
+  reproduce.py                 # one command: download data, train, calibrate, compare with the published scores
+  download_model.py            # downloads the trained model from the GitHub release
+  download_data.py             # downloads and verifies the Baltic training data
   train_autoencoder.py         # trains the GRU autoencoder (or causal forecaster) & pure-NumPy FeatureScaler
   finetune_autoencoder.py      # fine-tunes the autoencoder on local traffic (optional Baltic replay)
   train_detector.py            # fits context + multi-hour behavior model + 3-channel rarity calibrators
@@ -87,15 +92,52 @@ data/  models/  results/       # created locally, not committed
 
 ## 🔁 Reproducing the Model
 
-1. Download `data/datasets.zip` from the dataset repository above (about 290 MB) and extract `datasets/training_set.csv` to `data/training_set.csv`.
-2. Train the autoencoder, then the detector:
+The trained weights are not stored in this repository. After the environment setup above, either download them or rebuild them.
+
+**Download the trained model** (1.7 MB, from the [model release](https://github.com/moaahil1110/Hybrid-Maritime-Anomaly-Detection-Using-GRU-Autoencoder-and-One-Class-SVM/releases/tag/model-2026-12-31)):
 
 ```bash
+python scripts/download_model.py
+```
+
+**Or train it yourself:**
+
+```bash
+python scripts/reproduce.py
+```
+
+This downloads the training data (290 MB, checked against a checksum), trains the autoencoder with the settings behind the results below, fits the three-channel detector, and prints your scores next to the published ones. If it is interrupted, run it again and finished steps are skipped.
+
+- **Time:** about 90 minutes on a 4-core machine without a GPU (measured), after the download.
+- **Memory:** peaks at about 9 GB, so use a machine with at least 12 GB free.
+- **Disk:** about 2.5 GB free.
+- **Quick check:** `python scripts/reproduce.py --quick` trains on 20% of the ships for 5 epochs to confirm the setup works. It is scored on fewer ships, so its scores can't be compared with the published ones. It saves to `models/quick-trial/` so it never replaces the full model.
+
+Scores land close to the published ones, not exactly on them, because training differs slightly between machines and GPUs. A rebuild on 31 December 2026 (CPU only, `requirements-lock.txt`) gave:
+
+| Channel | PR-AUC (rebuilt / published) | ROC-AUC | Recall @ 0.5% FAR |
+|---|---|---|---|
+| Spoofing | 0.845 / 0.845 | 0.987 / 0.987 | 85.5% / 85.5% |
+| Behavior | 0.188 / 0.191 | 0.911 / 0.911 | 11.6% / 12.0% |
+| Dark ships | 0.067 / 0.067 | 0.796 / 0.796 | 13.8% / 13.8% |
+
+Its best `val_loss` was 0.00937 (published: 0.00942). The two DTU sets were not rerun.
+
+<details>
+<summary>Run the steps one at a time</summary>
+
+```bash
+python scripts/download_data.py
 python scripts/train_autoencoder.py --thin-step-s 600 --gru-units 16 --batch-size 4096 --lr 2e-3 --epochs 45
 python scripts/train_detector.py
 python scripts/run_benchmarks.py --eval-samples 100000
 ```
-*(Add `--sample-vessels 0.2 --epochs 5` for a quick trial run. Defaults in `train_autoencoder.py` are `--gru-units 32 --batch-size 1024 --epochs 150 --thin-step-s 0`, and `run_benchmarks.py` defaults to `--eval-samples 120000`; pass the exact flags above to reproduce the reported v2 benchmark numbers.)*
+
+The defaults in `train_autoencoder.py` are different (`--gru-units 32 --batch-size 1024 --epochs 150 --thin-step-s 0`), so pass the exact flags above to rebuild the published model.
+
+</details>
+
+`run_benchmarks.py` also scores the two real-world DTU sets if their files are in `data/benchmarks/`, and skips them if not. They are not downloaded automatically: get them from [DTU Data (Danish waters)](https://data.dtu.dk/articles/dataset/Labelled_evaluation_datasets_of_AIS_Trajectories_from_Danish_Waters_for_Abnormal_Behavior_Detection/21511815) and [DTU Data (Svalbard)](https://doi.org/10.11583/dtu.28553462), and save them as `dtu_danish/{raw,raw_info,interp600,interp600_info}.pkl` and `dtu_svalbard/{formatted_trajectories.pkl,df_ships.json}`.
 
 The scripts write the trained files to `models/latest-model/`, which is where `app/api.py` reads them:
 
@@ -116,26 +158,23 @@ Run the tests with `pytest`.
 
 ### Training on Google Colab
 
-Pick an **L4 GPU** runtime with High RAM, then run these cells. The trained files go to Google Drive, so they survive the runtime.
+Pick a **GPU** runtime, then run these cells. The trained files go to Google Drive, so they survive the runtime.
 
 ```python
 from google.colab import drive; drive.mount("/content/drive")
 !git clone https://github.com/moaahil1110/Hybrid-Maritime-Anomaly-Detection-Using-GRU-Autoencoder-and-One-Class-SVM.git repo
 %cd repo
 !pip -q install -r requirements.txt
-!mkdir -p data && curl -sL -o data/datasets.zip https://media.githubusercontent.com/media/hakola/marine-traffic-modelling/master/data/datasets.zip
-!unzip -o -j -q data/datasets.zip datasets/training_set.csv -d data
 %env MARITIME_MODEL_DIR=/content/drive/MyDrive/maritime/models/latest-model
 %env MARITIME_RESULTS_DIR=/content/drive/MyDrive/maritime/results
-!python scripts/train_autoencoder.py --thin-step-s 600 --gru-units 16 --batch-size 4096 --lr 2e-3 --epochs 45
-!python scripts/train_detector.py
+!python scripts/reproduce.py
 ```
 
 ---
 
 ## 🛰️ Running the Live Demo
 
-Requires a trained model in `models/latest-model/`. Live AIS comes from [Open Waters AIS](https://openwaters.io/api/ais/), free for personal and non-commercial use, and readable without a token. (aisstream.io, used before, shuts down on 31 December 2026.)
+Requires a trained model in `models/latest-model/` (see [Reproducing the Model](#-reproducing-the-model)). Live AIS comes from [Open Waters AIS](https://openwaters.io/api/ais/), free for personal and non-commercial use, and readable without a token. (aisstream.io, used before, shuts down on 31 December 2026.)
 
 ```bash
 python app/api.py                                   # terminal 1: API on port 5002
