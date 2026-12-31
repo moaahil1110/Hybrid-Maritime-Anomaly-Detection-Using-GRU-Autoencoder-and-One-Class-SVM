@@ -71,7 +71,7 @@ def summarize(report: dict) -> list[str]:
 def main():
     parser = argparse.ArgumentParser(description="Rebuild the published model from a fresh clone.")
     parser.add_argument("--quick", action="store_true",
-                        help="train on 20%% of ships for 5 epochs to check the setup; scores will be lower")
+                        help="train on 20%% of ships for 5 epochs to check the setup; its scores are not comparable")
     parser.add_argument("--force", action="store_true", help="retrain even if a trained model is already there")
     args = parser.parse_args()
 
@@ -109,7 +109,7 @@ def main():
     print(f"Best val_loss: {val_loss:.5f} (README {PUBLISHED_VAL_LOSS})")
     print("\n".join(summarize(json.loads(out_json.read_text()))))
     if args.quick:
-        print("This was a quick trial, so lower scores are expected. Run without --quick for the real model.")
+        print("This was a quick trial, scored on fewer ships, so do not compare it with the README. Run without --quick for the real model.")
 
 
 if __name__ == "__main__":
