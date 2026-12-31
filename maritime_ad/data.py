@@ -587,13 +587,14 @@ class FeatureScaler:
         self.n_features_in_ = None
 
     def fit(self, X):
-        X_arr = np.asarray(X, dtype=np.float64)
+        X_arr = np.asarray(X)
         self.n_features_in_ = X_arr.shape[1]
         self.mean_ = np.zeros(self.n_features_in_, dtype=np.float64)
         self.scale_ = np.ones(self.n_features_in_, dtype=np.float64)
         for col in self.continuous_indices:
-            mu = float(np.mean(X_arr[:, col]))
-            sd = float(np.std(X_arr[:, col]))
+            values = X_arr[:, col].astype(np.float64)  # one column at a time: a full float64 copy is ~5 GB
+            mu = float(np.mean(values))
+            sd = float(np.std(values))
             self.mean_[col] = mu
             self.scale_[col] = sd if sd > 1e-8 else 1.0
         return self
