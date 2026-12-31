@@ -67,6 +67,7 @@ pip install -r requirements.txt
 ```
 scripts/
   reproduce.py                 # one command: download data, train, calibrate, compare with the published scores
+  download_model.py            # downloads the trained model from the GitHub release
   download_data.py             # downloads and verifies the Baltic training data
   train_autoencoder.py         # trains the GRU autoencoder (or causal forecaster) & pure-NumPy FeatureScaler
   finetune_autoencoder.py      # fine-tunes the autoencoder on local traffic (optional Baltic replay)
@@ -91,13 +92,21 @@ data/  models/  results/       # created locally, not committed
 
 ## 🔁 Reproducing the Model
 
-The trained weights are not in this repository, but everything needed to rebuild them is. After the environment setup above, run:
+The trained weights are not stored in this repository. After the environment setup above, either download them or rebuild them.
+
+**Download the trained model** (1.7 MB, from the [model release](https://github.com/moaahil1110/Hybrid-Maritime-Anomaly-Detection-Using-GRU-Autoencoder-and-One-Class-SVM/releases/tag/model-2026-12-31)):
+
+```bash
+python scripts/download_model.py
+```
+
+**Or train it yourself:**
 
 ```bash
 python scripts/reproduce.py
 ```
 
-It downloads the training data (290 MB, checked against a checksum), trains the autoencoder with the settings behind the results below, fits the three-channel detector, and prints your scores next to the published ones. If it is interrupted, run it again and finished steps are skipped.
+This downloads the training data (290 MB, checked against a checksum), trains the autoencoder with the settings behind the results below, fits the three-channel detector, and prints your scores next to the published ones. If it is interrupted, run it again and finished steps are skipped.
 
 - **Time:** about 90 minutes on a 4-core machine without a GPU (measured), after the download.
 - **Memory:** peaks at about 9 GB, so use a machine with at least 12 GB free.

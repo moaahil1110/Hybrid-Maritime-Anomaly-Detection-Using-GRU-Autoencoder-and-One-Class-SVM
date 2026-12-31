@@ -67,3 +67,23 @@ def test_reproduce_summary_lines_up_rebuilt_and_published_scores():
     lines = reproduce.summarize({"baltic_suite1_spoofing": {"spoofing_v2": scores}})
     assert len(lines) == 3 and lines[2].startswith("spoofing")
     assert "0.500 / 0.845" in lines[2] and "0.750 / 0.987" in lines[2] and "n/a" in lines[2]
+
+
+def test_download_model_unpacks_verified_files_and_never_overwrites(tmp_path):
+    archive = tmp_path / "model.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("detector_config.json", "{}")
+    models = tmp_path / "models"
+
+    def get(sha):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "download_model.py"), "--url", archive.as_uri(), "--sha256", sha],
+            env={**os.environ, "MARITIME_MODEL_DIR": str(models)}, capture_output=True, text=True, timeout=60)
+
+    bad = get("0" * 64)
+    assert bad.returncode != 0 and "checksum" in bad.stderr and not models.exists()
+    good = get(hashlib.sha256(archive.read_bytes()).hexdigest())
+    assert good.returncode == 0, good.stderr
+    assert (models / "detector_config.json").read_text() == "{}"
+    again = get(hashlib.sha256(archive.read_bytes()).hexdigest())
+    assert again.returncode != 0 and "already holds files" in again.stderr
