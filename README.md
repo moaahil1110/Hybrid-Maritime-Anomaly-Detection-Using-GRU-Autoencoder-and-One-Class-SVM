@@ -99,12 +99,20 @@ python scripts/reproduce.py
 
 It downloads the training data (290 MB, checked against a checksum), trains the autoencoder with the settings behind the results below, fits the three-channel detector, and prints your scores next to the published ones. If it is interrupted, run it again and finished steps are skipped.
 
-- **Time:** @@TIME@@
-- **Memory:** @@MEM@@
+- **Time:** about 90 minutes on a 4-core machine without a GPU (measured), after the download.
+- **Memory:** peaks at about 9 GB, so use a machine with at least 12 GB free.
 - **Disk:** about 2.5 GB free.
 - **Quick check:** `python scripts/reproduce.py --quick` trains on 20% of the ships for 5 epochs to confirm the setup works. Its scores are lower, and it saves to `models/quick-trial/` so it never replaces the full model.
 
-Scores land close to the published ones, not exactly on them, because training differs slightly between machines and GPUs.
+Scores land close to the published ones, not exactly on them, because training differs slightly between machines and GPUs. A rebuild on 31 December 2026 (CPU only, `requirements-lock.txt`) gave:
+
+| Channel | PR-AUC (rebuilt / published) | ROC-AUC | Recall @ 0.5% FAR |
+|---|---|---|---|
+| Spoofing | 0.845 / 0.845 | 0.987 / 0.987 | 85.5% / 85.5% |
+| Behavior | 0.188 / 0.191 | 0.911 / 0.911 | 11.6% / 12.0% |
+| Dark ships | 0.067 / 0.067 | 0.796 / 0.796 | 13.8% / 13.8% |
+
+Its best `val_loss` was 0.00937 (published: 0.00942). The two DTU sets were not rerun.
 
 <details>
 <summary>Run the steps one at a time</summary>

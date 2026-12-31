@@ -135,7 +135,7 @@ del tr_parts, va_parts, te_parts, b_tr, b_va, b_te
 df_train = thin_tracks(df_train_raw, THIN_STEP_S) if THIN_STEP_S > 0 else df_train_raw
 df_val = thin_tracks(df_val_raw, THIN_STEP_S) if THIN_STEP_S > 0 else df_val_raw
 df_test = thin_tracks(df_test_raw, THIN_STEP_S) if THIN_STEP_S > 0 else df_test_raw
-del df_train_raw, df_val_raw  # the full Baltic data only just fits in 16 GB, so drop what is no longer needed
+del df_train_raw, df_val_raw  # large on the full Baltic data and not used again
 
 # %% Fit unsupervised spatial context (ports/anchorages & corridors) + multi-hour behavior model on training tracks
 context_model = MaritimeContext.fit(df_train)
